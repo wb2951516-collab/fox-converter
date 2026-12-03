@@ -53,10 +53,12 @@
   <!-- ═══ 中栏：邮件列表 ═══ -->
   <section class="list-panel" id="listPanel">
     <div class="list-header">
-      <div class="search-box">
+      <div class="search-box" id="searchWrap">
         <svg class="icon search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
         <input type="search" id="searchInput" data-i18n-ph="search.ph" placeholder="搜索邮件…" autocomplete="off" spellcheck="false">
+        <svg class="search-spin" id="searchSpin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="14" height="14" style="display:none" aria-hidden="true"><path d="M21 12a9 9 0 11-6.2-8.56"/></svg>
       </div>
+      <div class="search-hint" id="searchHint" style="display:none" role="status"></div>
       <div class="sort-select">
         <select id="groupSelect" aria-label="group">
           <option value="" data-i18n="group.none">不分组</option>

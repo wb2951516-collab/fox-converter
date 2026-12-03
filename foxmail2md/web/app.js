@@ -100,7 +100,9 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch {}
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = res.status;   // 调用方可按状态码分流（409 = 搜索超时）
+    throw err;
   }
   return res.json();
 }
@@ -142,8 +144,26 @@ function addrKey(s) {
 let loadSeq = 0;          // 请求序号：过期响应不渲染（防慢响应覆盖新结果）
 let loadAbort = null;     // 连打搜索时中止在途请求
 const groupCache = new Map();  // 分组 key → 成员列表（作用域变化时清空）
+// 分层搜索状态：header 层（打字中，~100ms）→ auto 层（停顿 600ms，含正文）→ deep（回车）
+const SEARCH_BUDGET_MS = 3000;   // auto 层时间预算，超时提示回车搜到底
+let autoTimer = null;            // auto 层防抖定时器（header 层据此判断转圈归属）
+const searchState = { deepHint: false, busy: false };
 
 function clearGroupCache() { groupCache.clear(); }
+
+function setSearchIndicator(busy, hint) {
+  // 转圈 = 有搜索请求在途（任一层）；hint = 正文搜索超时提示，直到下次输入清除
+  const wrap = $('#searchWrap');
+  const spin = $('#searchSpin');
+  const hintEl = $('#searchHint');
+  if (!wrap || !spin || !hintEl) return;
+  searchState.busy = !!busy;
+  searchState.deepHint = !!hint;
+  spin.style.display = searchState.busy ? 'block' : 'none';
+  wrap.classList.toggle('deep-hint', !!hint);
+  hintEl.style.display = hint ? 'block' : 'none';
+  if (hint) hintEl.textContent = t('search.timeout');
+}
 
 function mailItemHtml(m) {
   const attSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="12" height="12"><path d="M21 12.5l-8.5 8.5a5 5 0 01-7-7L14 5.5a3.5 3.5 0 015 5L10.5 19a2 2 0 01-3-3l6.5-6.5"/></svg>';
@@ -158,16 +178,24 @@ function mailItemHtml(m) {
     </button>`;
 }
 
-async function loadMails() {
+async function loadMails(mode = 'auto') {
+  // mode: header（打字中，仅头字段）/ auto（停顿后，头字段+正文）/ deep（回车，强制正文）
   const seq = ++loadSeq;
   if (loadAbort) loadAbort.abort();
   const ac = new AbortController();
   loadAbort = ac;
-  const params = new URLSearchParams({ search: state.search, order: state.order });
+  const searching = !!state.search;
+  // 分层只对搜索生效；无搜索的列表/分组 scope 无意义，后端对空 search 直接返回全量
+  const scope = searching ? mode : 'header';
+  const params = new URLSearchParams({ search: state.search, order: state.order, scope });
   if (state.archiveId) params.set('archive_id', state.archiveId);
+  // 预算只给 auto 层（deep 由用户显式回车触发，要搜到底）
+  if (searching && mode === 'auto') params.set('budget_ms', SEARCH_BUDGET_MS);
+  const isGroup = !!state.group;
+  if (searching) setSearchIndicator(true, false);
   let data;
   try {
-    if (state.group) {
+    if (isGroup) {
       params.set('group', state.group);
       data = await api(`/api/mails?${params}`, { signal: ac.signal });
     } else {
@@ -176,12 +204,19 @@ async function loadMails() {
       data = await api(`/api/mails?${params}`, { signal: ac.signal });
     }
   } catch (e) {
-    if (ac.signal.aborted) return;  // 已被更新的请求取代
+    if (ac.signal.aborted) return;  // 已被更新的请求取代（新请求自己管转圈）
+    if (e.status === 409 && searching) {
+      // 正文搜索超时：保留头字段结果，提示回车搜到底
+      if (seq !== loadSeq) return;
+      setSearchIndicator(false, true);
+      return;
+    }
+    setSearchIndicator(false, false);
     throw e;
   }
   if (seq !== loadSeq) return;
   state.total = data.total;
-  if (state.group) {
+  if (isGroup) {
     renderGroupHeaders(data.groups || []);
     $('#listFooter').innerHTML =
       `<span class="num">${t('list.groups', { n: (data.groups || []).length, m: data.total })}</span>`;
@@ -189,6 +224,11 @@ async function loadMails() {
     renderMailList(data.items);
     renderPagination();
   }
+  // header 层回来后若 auto 层已在防抖中等待，转圈交给 auto 层请求关；
+  // 否则（deep 层 / 无后续）直接关
+  const autoPending = searching && mode === 'header' && autoTimer !== null;
+  if (!autoPending) setSearchIndicator(false, false);
+  return data;
 }
 
 function groupsLabel() {
@@ -740,13 +780,41 @@ function bindEvents() {
   $('#cleanupCloseBtn').addEventListener('click', () => { $('#cleanupPanel').style.display = 'none'; resetRoute(); });
   $('#guideCloseBtn').addEventListener('click', () => { $('#guidePanel').style.display = 'none'; resetRoute(); });
 
-  const doSearch = debounce(() => {
+  // 分层搜索防抖：200ms 出头字段结果（跟手），600ms 后再补正文深搜
+  let headerTimer = null;
+  const runHeaderSearch = () => {
     state.search = $('#searchInput').value.trim();
     state.page = 1;
     clearGroupCache();
-    loadMails();
-  }, 350);
-  $('#searchInput').addEventListener('input', doSearch);
+    loadMails('header');
+  };
+  const runAutoSearch = () => {
+    autoTimer = null;
+    if (!state.search) return;
+    loadMails('auto');
+  };
+  $('#searchInput').addEventListener('input', () => {
+    setSearchIndicator(false, false);  // 新输入清掉上次的超时提示
+    clearTimeout(headerTimer);
+    clearTimeout(autoTimer);
+    autoTimer = -1;  // 占位：标记 auto 层待发（header 层回来时据此保留转圈）
+    headerTimer = setTimeout(() => {
+      runHeaderSearch();
+      autoTimer = setTimeout(runAutoSearch, 600);
+    }, 200);
+  });
+  $('#searchInput').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    clearTimeout(headerTimer);
+    clearTimeout(autoTimer);
+    autoTimer = null;
+    state.search = $('#searchInput').value.trim();
+    state.page = 1;
+    if (!state.search) { loadMails('header'); return; }
+    clearGroupCache();
+    loadMails('deep');   // 回车：强制正文 LIKE 搜到底，无预算
+  });
   $('#sortSelect').addEventListener('change', (e) => {
     state.order = e.target.value;
     state.page = 1;
@@ -834,10 +902,33 @@ async function loadSettings() {
     $('#settingDataDir').value = p.data_dir;
     $('#settingDir').value = p.export_dir;
     $('#dataSizeLabel').textContent = `(${fmtSize(p.data_size)})`;
-    $('#exportSizeLabel').textContent = `(${fmtSize(p.export_size)})`;
+    // 导出目录体积由后台线程算（11GB+ 要数秒）：未就绪先显示「计算中」，就绪后自动补上
+    if (p.export_size_ready) {
+      $('#exportSizeLabel').textContent = `(${fmtSize(p.export_size)})`;
+    } else {
+      $('#exportSizeLabel').textContent = t('set.size.calculating');
+      pollExportSize();
+    }
     state.exportConfigured = !!p.export_configured;
     $('#migrateNote').textContent = p.export_configured ? t('set.migrate.note.ok') : t('set.migrate.note.cfg');
   } catch {}
+}
+
+let exportSizePolling = false;
+async function pollExportSize() {
+  if (exportSizePolling) return;
+  exportSizePolling = true;
+  for (let i = 0; i < 30; i++) {   // 最多等 60 秒
+    await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const p = await api('/api/paths');
+      if (p.export_size_ready) {
+        $('#exportSizeLabel').textContent = `(${fmtSize(p.export_size)})`;
+        break;
+      }
+    } catch { break; }
+  }
+  exportSizePolling = false;
 }
 
 async function saveSettings() {
@@ -1059,20 +1150,24 @@ async function init() {
   }
   applyLang(lang);
 
+  // 启动请求：探活先行（失联横幅要尽早），其余互不依赖的并行发出
   try { await api('/api/health'); }
   catch { $('#offlineBanner').style.display = 'flex'; }
 
-  try {
-    await loadArchives();
-    await loadMails();
-    renderStats();
-  } catch (e) {
-    console.error('init', e);
-    toast(t('load.fail', { msg: e.message }));
+  const results = await Promise.allSettled([
+    loadArchives(),
+    loadMails(),
+    renderStats(),
+    pollMigration(),
+    refreshExportConfigured(),
+  ]);
+  const failed = results.find((r) => r.status === 'rejected' && r.reason);
+  if (failed) {
+    console.error('init', failed.reason);
+    toast(t('load.fail', { msg: failed.reason.message }));
   }
-  pollMigration();
 
-  if ((await refreshExportConfigured()) === false) {
+  if (state.exportConfigured === false) {
     $$('.nav-item[data-route]').forEach((b) => b.classList.remove('active'));
     document.querySelector('.nav-item[data-route="settings"]')?.classList.add('active');
     $('#settingsPanel').style.display = 'flex';

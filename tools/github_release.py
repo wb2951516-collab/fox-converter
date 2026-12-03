@@ -14,12 +14,12 @@ import sys
 from pathlib import Path
 
 REPO = 'wb2951516-collab/fox-converter'
-TAG = 'v2.3.1'
+TAG = 'v2.3.2'
 API_HOST = 'api.github.com'          # 固定字面量 host
 UPLOAD_HOST = 'uploads.github.com'   # 固定字面量 host
 ROOT = Path(__file__).resolve().parent.parent
-NOTES = ROOT / 'installer' / 'build' / 'v2.3.1-release-notes.md'
-ASSET = ROOT / 'installer' / 'build' / 'FoxConverter_Setup_v2.3.1.exe'
+NOTES = ROOT / 'installer' / 'build' / 'v2.3.2-release-notes.md'
+ASSET = ROOT / 'installer' / 'build' / 'FoxConverter_Setup_v2.3.2.exe'
 
 
 def gh_token():

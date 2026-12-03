@@ -20,6 +20,8 @@ window.I18N = {
     'st.range': '时间',
 
     'search.ph': '搜索邮件…',
+    'search.timeout': '正文搜索耗时较长，已先显示主题/发件人匹配结果。按回车继续完整搜索正文。',
+    'set.size.calculating': '（计算中…）',
     'group.none': '不分组',
     'group.subject': '按主题',
     'group.from': '按发件人',
@@ -224,6 +226,8 @@ window.I18N = {
     'st.range': 'Range',
 
     'search.ph': 'Search emails…',
+    'search.timeout': 'Body search is taking long — showing subject/sender matches first. Press Enter to search the full body.',
+    'set.size.calculating': '(calculating…)',
     'group.none': 'No grouping',
     'group.subject': 'By subject',
     'group.from': 'By sender',

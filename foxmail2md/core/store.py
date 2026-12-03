@@ -74,6 +74,8 @@ CREATE INDEX IF NOT EXISTS idx_emails_msgid ON emails(message_id);
 CREATE INDEX IF NOT EXISTS idx_emails_archive ON emails(archive_id);
 CREATE INDEX IF NOT EXISTS idx_emails_archive_date ON emails(archive_id, date_iso);
 CREATE INDEX IF NOT EXISTS idx_archives_path ON archives(source_path);
+-- 统计聚合专用覆盖索引：聚合只扫这个瘦索引（~1MB），不触碰 1.4GB 正文列
+CREATE INDEX IF NOT EXISTS idx_emails_stats ON emails(archive_id, has_attachments, attachment_count, raw_size, date_iso);
 CREATE VIRTUAL TABLE IF NOT EXISTS emails_fts USING fts5(
     body_text, body_md,
     content='emails', content_rowid='id',
@@ -150,6 +152,10 @@ def addr_key(addr: str) -> str:
     return (m.group(1) if m else s).strip() or '(empty)'
 
 
+class SearchTimeout(Exception):
+    """查询超出时间预算被主动中断（progress_handler 触发 interrupt）"""
+
+
 class Store:
     """SQLite 邮件存储（线程本地持久连接 + 显式事务）"""
 
@@ -213,6 +219,25 @@ class Store:
                 conn.close()
             except sqlite3.Error:
                 pass
+
+    @contextmanager
+    def _time_budget(self, budget_ms):
+        """给本线程连接上的查询设时间预算：超时由 progress_handler 中断并转成 SearchTimeout。
+        budget_ms 为 None/0 时不设限。连接是线程本地的，不会影响其他线程的查询。"""
+        if not budget_ms:
+            yield
+            return
+        conn = self._conn()
+        deadline = time.monotonic() + budget_ms / 1000.0
+        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 20000)
+        try:
+            yield
+        except sqlite3.OperationalError as e:
+            if 'interrupt' in str(e).lower() or 'interrupted' in str(e).lower():
+                raise SearchTimeout(str(e)) from e
+            raise
+        finally:
+            conn.set_progress_handler(None, 0)
 
     # ── 元信息 ──
     def meta_get(self, key: str) -> Optional[str]:
@@ -337,21 +362,28 @@ class Store:
         return len(rows)
 
     # ── 搜索条件路由 ──
-    def _search_cond(self, search: str):
-        """返回 (条件 SQL, 参数)。头字段 LIKE + 正文 FTS（≥3 字符且索引就绪）。"""
+    # scope 决定搜哪些列：
+    #   header: 仅主题/发件人/收件人（LIKE，瘦列，~100ms，打字过程中即打即显）
+    #   auto  : 头字段 + 正文（≥3 字且索引就绪走 FTS；否则正文 LIKE 回退）
+    #   deep  : 强制头字段 + 正文 LIKE（回车搜到底：FTS 未命中但子串存在的边界）
+    # auto/deep 带 budget_ms 时用 progress_handler 做时间预算，超时抛 SearchTimeout。
+    def _search_cond(self, search: str, scope: str = 'auto'):
+        """返回 (条件 SQL, 参数)。"""
         s = (search or '').strip()
         if not s:
             return '', []
         like = f'%{s}%'
         header = '(subject LIKE ? OR from_addr LIKE ? OR to_addr LIKE ?)'
         args = [like, like, like]
-        if len(s) >= 3 and self.fts_ready():
+        if scope == 'header':
+            return f'({header})', args
+        if scope == 'auto' and len(s) >= 3 and self.fts_ready():
             match = '"' + s.replace('"', '""') + '"'
             cond = f'({header} OR id IN (SELECT rowid FROM emails_fts WHERE emails_fts MATCH ?))'
             args.append(match)
-        else:
-            cond = (f'({header} OR body_text LIKE ? OR body_md LIKE ?)')
-            args.extend([like, like])
+            return cond, args
+        cond = f'({header} OR body_text LIKE ? OR body_md LIKE ?)'
+        args.extend([like, like])
         return cond, args
 
     # ── 存档管理 ──
@@ -503,10 +535,16 @@ class Store:
 
     def list_mails(self, source_file: str = '', archive_id: int = 0, page: int = 1,
                    per_page: int = 50, search: str = '', order: str = 'date_desc',
-                   group: str = '') -> dict:
-        """分页列表 / 分组头列表；archive_id>0 时按存档过滤"""
+                   group: str = '', search_scope: str = 'auto',
+                   budget_ms: int = 0) -> dict:
+        """分页列表 / 分组头列表；archive_id>0 时按存档过滤。
+
+        search_scope: header（仅头字段）/ auto（头字段+正文 FTS）/ deep（强制正文 LIKE）
+        budget_ms: auto/deep 的时间预算，超时抛 SearchTimeout
+        """
         if group in GROUP_COL:
-            return self._list_groups(source_file, archive_id, search, group)
+            return self._list_groups(source_file, archive_id, search, group, search_scope,
+                                     budget_ms)
         offset = (page - 1) * per_page
         order_clause = {
             'date_desc': 'date_iso DESC',
@@ -514,47 +552,53 @@ class Store:
             'subject': 'subject',
         }.get(order, 'date_iso DESC')
         scope, sargs = self._scope_cond(source_file, archive_id)
-        search_cond, cargs = self._search_cond(search)
+        search_cond, cargs = self._search_cond(search, search_scope)
         where = f'{scope} AND {search_cond}' if search_cond else scope
         args = (*sargs, *cargs)
         conn = self._conn()
-        count_row = conn.execute(
-            f'SELECT COUNT(*) FROM emails WHERE {where}', args).fetchone()
-        total = count_row[0]
-        rows = conn.execute(
-            f'SELECT {LIST_COLS} FROM emails WHERE {where} '
-            f'ORDER BY {order_clause} LIMIT ? OFFSET ?',
-            (*args, per_page, offset),
-        ).fetchall()
+        with self._time_budget(budget_ms):
+            count_row = conn.execute(
+                f'SELECT COUNT(*) FROM emails WHERE {where}', args).fetchone()
+            total = count_row[0]
+            rows = conn.execute(
+                f'SELECT {LIST_COLS} FROM emails WHERE {where} '
+                f'ORDER BY {order_clause} LIMIT ? OFFSET ?',
+                (*args, per_page, offset),
+            ).fetchall()
         return {
             'total': total,
             'page': page,
             'per_page': per_page,
+            'scope': search_scope,
             'items': [self._row_to_list_item(r) for r in rows],
         }
 
     def _list_groups(self, source_file: str, archive_id: int, search: str,
-                     group: str) -> dict:
+                     group: str, search_scope: str = 'auto', budget_ms: int = 0) -> dict:
         gcol = GROUP_COL[group]
         gexpr = f'COALESCE({gcol}, \'\')'
         scope, sargs = self._scope_cond(source_file, archive_id)
-        search_cond, cargs = self._search_cond(search)
+        search_cond, cargs = self._search_cond(search, search_scope)
         where = f'{scope} AND {search_cond}' if search_cond else scope
-        rows = self._conn().execute(
-            f'SELECT {gexpr} AS key, COUNT(*) AS n FROM emails WHERE {where} '
-            f'GROUP BY {gexpr} ORDER BY n DESC, key ASC',
-            (*sargs, *cargs),
-        ).fetchall()
+        with self._time_budget(budget_ms):
+            rows = self._conn().execute(
+                f'SELECT {gexpr} AS key, COUNT(*) AS n FROM emails WHERE {where} '
+                f'GROUP BY {gexpr} ORDER BY n DESC, key ASC',
+                (*sargs, *cargs),
+            ).fetchall()
         return {
             'total': sum(r['n'] for r in rows),
             'group': group,
+            'scope': search_scope,
             'groups': [{'key': r['key'], 'count': r['n']} for r in rows],
         }
 
     def list_group_members(self, group: str, key: str, source_file: str = '',
                            archive_id: int = 0, search: str = '', page: int = 1,
-                           per_page: int = 2000, order: str = 'date_desc') -> dict:
-        """拉取某个分组内的邮件（头字段），供点开分组时加载"""
+                           per_page: int = 2000, order: str = 'date_desc',
+                           search_scope: str = 'header', budget_ms: int = 0) -> dict:
+        """拉取某个分组内的邮件（头字段），供点开分组时加载。
+        分组视图下的搜索默认只搜头字段（分组本身已走全文，成员过滤保持轻量）。"""
         gcol = GROUP_COL.get(group)
         if not gcol:
             raise ValueError(f'未知分组字段: {group}')
@@ -566,18 +610,19 @@ class Store:
             'subject': 'subject',
         }.get(order, 'date_iso DESC')
         scope, sargs = self._scope_cond(source_file, archive_id)
-        search_cond, cargs = self._search_cond(search)
+        search_cond, cargs = self._search_cond(search, search_scope)
         where = f'{scope} AND {search_cond} AND {gexpr} = ?' if search_cond \
             else f'{scope} AND {gexpr} = ?'
         args = (*sargs, *cargs, key)
         conn = self._conn()
-        total = conn.execute(
-            f'SELECT COUNT(*) FROM emails WHERE {where}', args).fetchone()[0]
-        rows = conn.execute(
-            f'SELECT {LIST_COLS} FROM emails WHERE {where} '
-            f'ORDER BY {order_clause} LIMIT ? OFFSET ?',
-            (*args, per_page, offset),
-        ).fetchall()
+        with self._time_budget(budget_ms):
+            total = conn.execute(
+                f'SELECT COUNT(*) FROM emails WHERE {where}', args).fetchone()[0]
+            rows = conn.execute(
+                f'SELECT {LIST_COLS} FROM emails WHERE {where} '
+                f'ORDER BY {order_clause} LIMIT ? OFFSET ?',
+                (*args, per_page, offset),
+            ).fetchall()
         return {
             'total': total,
             'page': page,
@@ -605,7 +650,9 @@ class Store:
         return d
 
     def stats(self, source_file: str = '', archive_id: int = 0) -> dict:
-        """统计信息；archive_id>0 时按存档过滤"""
+        """统计信息；archive_id>0 时按存档过滤。
+        idx_emails_stats 覆盖索引让聚合只扫瘦索引（~1MB，实测 2300ms→1ms），
+        不触碰 1.4GB 正文列；规划器会自动选用，无需 INDEXED BY 强制。"""
         scope, sargs = self._scope_cond(source_file, archive_id)
         conn = self._conn()
         r = conn.execute(

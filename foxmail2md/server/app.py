@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from ..core import FoxArchive, count_emails, is_fox_file, parse_mail, export_mail
-from ..core.store import Store
+from ..core.store import Store, SearchTimeout
 from ..config import (load_config, save_config, get_export_dir, get_data_dir,
                       get_db_path)
 
@@ -532,16 +532,26 @@ def list_mails(
     search: str = Query(''),
     order: str = Query('date_desc'),
     group: str = Query(''),
+    scope: str = Query('auto'),
+    budget_ms: int = Query(0, ge=0, le=60000),
 ):
+    """scope: header（仅头字段，打字过程）/ auto（头字段+正文 FTS）/ deep（强制正文 LIKE）
+    budget_ms: 时间预算，超时返回 409，前端提示按回车搜到底"""
+    if scope not in ('header', 'auto', 'deep'):
+        raise HTTPException(400, 'scope 仅支持 header / auto / deep')
     if not archive_id and not source:
         archives = _store.list_archives()
         if not archives:
             if group:
-                return {'total': 0, 'group': group, 'groups': []}
-            return {'total': 0, 'page': page, 'per_page': per_page, 'items': []}
+                return {'total': 0, 'group': group, 'groups': [], 'scope': scope}
+            return {'total': 0, 'page': page, 'per_page': per_page, 'items': [], 'scope': scope}
     if group and group not in ('subject', 'from', 'to'):
         raise HTTPException(400, 'group 仅支持 subject / from / to')
-    return _store.list_mails(source, archive_id, page, per_page, search, order, group)
+    try:
+        return _store.list_mails(source, archive_id, page, per_page, search, order, group,
+                                 search_scope=scope, budget_ms=budget_ms)
+    except SearchTimeout:
+        raise HTTPException(409, '正文搜索超时，请按回车继续完整搜索')
 
 
 @app.get('/api/mails/group_members')
@@ -554,11 +564,20 @@ def list_group_members(
     per_page: int = Query(2000, ge=1, le=2000),
     search: str = Query(''),
     order: str = Query('date_desc'),
+    scope: str = Query('header'),
+    budget_ms: int = Query(0, ge=0, le=60000),
 ):
+    """分组视图下成员过滤默认仅头字段（分组本身已走全文，成员过滤保持轻量）"""
     if group not in ('subject', 'from', 'to'):
         raise HTTPException(400, 'group 仅支持 subject / from / to')
-    return _store.list_group_members(group, key, source, archive_id, search,
-                                     page, per_page, order)
+    if scope not in ('header', 'auto', 'deep'):
+        raise HTTPException(400, 'scope 仅支持 header / auto / deep')
+    try:
+        return _store.list_group_members(group, key, source, archive_id, search,
+                                         page, per_page, order,
+                                         search_scope=scope, budget_ms=budget_ms)
+    except SearchTimeout:
+        raise HTTPException(409, '正文搜索超时，请按回车继续完整搜索')
 
 
 @app.get('/api/mails/{mail_id}')
@@ -670,13 +689,13 @@ def download_attachments_zip(mail_id: int):
 # ── 设置 ─────────────────────────────────────────────────────────────────────
 @app.get('/api/health')
 def health():
-    """探活：供本机前端与外部智能体使用"""
-    stats = _store.stats()
+    """探活：供本机前端与外部智能体使用。保持最轻——init 第一个请求就是它，
+    不能让它承担聚合（旧版这里做全表 SUM，冷缓存下 7 秒拖住整个启动）。"""
     return {
         'app': 'Fox Converter',
-        'version': '2.3.1',
+        'version': '2.3.2',
         'archives': len(_store.list_archives()),
-        'emails': stats.get('total', 0),
+        'emails': _store.email_count(),
         'auth_required': bool(load_config().get('api_key')),
         'port': load_config().get('port', 8732),
     }
@@ -750,26 +769,52 @@ def _dir_size(p: Path) -> int:
     return total
 
 
-_dir_size_cache = {'path': None, 'size': 0, 'at': 0.0}
+_dir_size_cache = {'path': None, 'size': None, 'at': 0.0}
+_dir_size_lock = threading.Lock()
+_dir_size_worker = {'thread': None}
+
+
+def _dir_size_refresh_async(export_dir: Path):
+    """后台线程遍历目录算体积（11GB+ 目录要 8 秒，不能在请求路径上做）；
+    同一目录已有线程在跑则不重复启动。"""
+    with _dir_size_lock:
+        if (_dir_size_worker['thread'] is not None
+                and _dir_size_worker['thread'].is_alive()
+                and _dir_size_cache['path'] == str(export_dir)):
+            return
+        _dir_size_cache['path'] = str(export_dir)
+        _dir_size_cache['at'] = time.time()
+
+        def work():
+            try:
+                size = _dir_size(export_dir) if export_dir.exists() else 0
+                _dir_size_cache['size'] = size
+            except OSError:
+                _dir_size_cache['size'] = 0
+
+        t = threading.Thread(target=work, daemon=True, name='fox2md-dirsize')
+        _dir_size_worker['thread'] = t
+        t.start()
 
 
 @app.get('/api/paths')
 def get_paths():
-    """存储位置信息。导出目录体积遍历整棵树（可达数 GB），加 30s 缓存避免设置页反复全扫"""
+    """存储位置信息。导出目录体积由后台线程计算：首次返回 null（前端显示「计算中」），
+    缓存超过 5 分钟则触发后台刷新并立即返回旧值——请求本身恒为毫秒级。"""
     cfg = load_config()
     data_dir = get_data_dir(cfg)
     export_dir = get_export_dir(cfg)
     db_file = get_db_path(cfg)
-    now = time.time()
     if (_dir_size_cache['path'] != str(export_dir)
-            or now - _dir_size_cache['at'] > 30):
-        _dir_size_cache.update(path=str(export_dir), at=now,
-                               size=_dir_size(export_dir) if export_dir.exists() else 0)
+            or time.time() - _dir_size_cache['at'] > 300
+            or _dir_size_cache['size'] is None):
+        _dir_size_refresh_async(export_dir)
     return {
         'data_dir': str(data_dir),
         'data_size': db_file.stat().st_size if db_file.exists() else 0,
         'export_dir': str(export_dir),
         'export_size': _dir_size_cache['size'],
+        'export_size_ready': _dir_size_cache['size'] is not None,
         # 导出目录是否已由用户显式设置（未设置时不允许导入，防止误写系统默认盘）
         'export_configured': bool(cfg.get('export_dir')),
         'data_configured': bool(cfg.get('data_dir')),
