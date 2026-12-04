@@ -30,26 +30,40 @@ app = FastAPI(title='Fox Converter')
 _tasks = {}  # task_id -> {status, progress, total, current_subject, error, source}
 _store = Store(get_db_path(load_config()))
 
-# 老库升级：后台建统计覆盖索引 + 回填分组键 + 构建 FTS trigram 索引；
-# 完成前统计走慢扫描、搜索自动回退 LIKE，功能均可用
-_migration = {'status': 'idle', 'phase': '', 'done': 0, 'total': 0, 'error': ''}
+# 老库升级：后台建覆盖索引（统计聚合 / 头字段搜索）+ 回填分组键 + 构建 FTS trigram 索引；
+# 完成前统计走慢扫描、搜索照常可用，功能均不受影响。
+# rebuilt_fts：本次后台任务是否重建了全文索引（供升级路径回归测试与排障）
+_migration = {'status': 'idle', 'phase': '', 'done': 0, 'total': 0, 'error': '',
+              'rebuilt_fts': False}
 
 
 def _migration_worker():
     try:
-        # 0) 统计覆盖索引：v2.3.1 及更早升级上来的老库没有。同步建会拖过 launcher
-        #    的 20 秒启动监督，故放这里；单条 DDL 原子完成，期间读不受影响
-        if not _store.has_stats_index():
-            _migration.update(status='running', phase='index',
-                              done=0, total=_store.email_count())
-            _store.build_stats_index()
+        # v2.3.3 的迁移线程有缺陷：全文索引已就绪时，仍会把全部邮件往里再灌一遍（检索
+        # 结果不受影响，但索引体积约翻倍）。该线程只建统计索引、从不建头字段索引，所以
+        # "有统计索引而没有可用头字段索引"的库都经过它——必须在下面建索引之前判定
+        stale_fts = _store.has_stats_index() and not _store.has_header_index()
+        # 0) 覆盖索引：老库缺一个或两个（或头字段索引定义过旧）。同步建会拖过 launcher 的
+        #    20 秒启动监督，故放这里；各是一条原子 DDL，期间读不受影响
+        for missing, build in ((_store.has_stats_index, _store.build_stats_index),
+                               (_store.has_header_index, _store.build_header_index)):
+            if not missing():
+                _migration.update(status='running', phase='index',
+                                  done=0, total=_store.email_count())
+                build()
+        # 1) 全文索引：已就绪且未经过上述缺陷 → 无事可做。
+        #    这里必须返回——下面的分块重建没有就绪保护，对已就绪的索引执行就是重复灌入
+        if _store.fts_ready() and not stale_fts:
+            _migration.update(status='done')
+            return
         if _store.email_count() == 0:
             _migration.update(status='done')
             return
         total = _store.email_count()
-        _migration.update(status='running', phase='prepare', total=total)
-        if not _store.fts_ready():
-            _store.fts_build_begin()
+        _migration.update(status='running', phase='prepare', done=0, total=total,
+                          rebuilt_fts=True)
+        # 未就绪 → 从头建；经 v2.3.3 重复灌入 → 先清空再重建
+        _store.fts_build_begin()
         # 1) 分组键回填（快，秒级；分组接口在 norm 就绪前走前端兜底）
         while True:
             n = _store.backfill_norm_keys()
@@ -69,9 +83,9 @@ def _migration_worker():
         _migration.update(status='error', error=str(e))
 
 
-if not _store.fts_ready() or not _store.has_stats_index():
-    # 老库升级：后台建统计覆盖索引 + 回填分组键 + 重建 FTS
-    #（全新空库两者都已在 Store 初始化时就位）
+if not (_store.fts_ready() and _store.has_stats_index() and _store.has_header_index()):
+    # 老库升级：后台建覆盖索引（统计 / 头字段搜索，含定义过旧需重建的）+ 回填分组键 +
+    # 重建 FTS（全新空库这些都已在 Store 初始化时就位）
     _migration.update(status='running', phase='prepare', total=_store.email_count())
     threading.Thread(target=_migration_worker, daemon=True,
                      name='fox2md-migration').start()
@@ -701,7 +715,7 @@ def health():
     不能让它承担聚合（旧版这里做全表 SUM，冷缓存下 7 秒拖住整个启动）。"""
     return {
         'app': 'Fox Converter',
-        'version': '2.3.3',
+        'version': '2.3.4',
         'archives': len(_store.list_archives()),
         'emails': _store.email_count(),
         'auth_required': bool(load_config().get('api_key')),
