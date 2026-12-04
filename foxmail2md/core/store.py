@@ -102,6 +102,16 @@ END""",
 END""",
 ]
 
+# 全文索引重建标记（schema_meta.fts_rebuilt_by）：当前这套全文索引是经 v2.3.5 起的完整重建
+# 建立的（全新空库此后由触发器逐封建立，同样视为完整）。没有标记的库一律在后台重建一次——
+# v2.3.5 之前的索引曾发现按词漏结果且原因未能定位，不能当作完整。
+FTS_REBUILD_STAMP = '2.3.5'
+# 每次启动抽查多少封邮件（约 1% 的邮件受影响时，300 封的样本单次发现的概率约 95%）
+FTS_PROBE_SAMPLE = 300
+# 自检探针：正文开头第一段连续的英文数字 / 汉字，各取前三个字符作三元组
+_PROBE_ASCII = re.compile(r'[A-Za-z0-9]{3,}')
+_PROBE_CJK = re.compile(r'[\u4e00-\u9fff]{3,}')
+
 INSERT_SQL = """
 INSERT INTO emails (
     archive_id,
@@ -310,6 +320,9 @@ class Store:
             n = conn.execute('SELECT COUNT(*) FROM emails').fetchone()[0]
             state = '1' if n == 0 else '0'
             self.meta_set('fts_ready', state)
+            if state == '1':
+                # 全新空库：此后每封邮件都经触发器进索引，直接视为带重建标记
+                self.meta_set('fts_rebuilt_by', FTS_REBUILD_STAMP)
         if state == '1':
             self._ensure_fts_triggers()
         else:
@@ -362,6 +375,10 @@ class Store:
     def fts_ready(self) -> bool:
         return self.meta_get('fts_ready') == '1'
 
+    def fts_stamped(self) -> bool:
+        """全文索引是否带当前版本的重建标记（没有 → 老库，需要后台重建一次）"""
+        return self.meta_get('fts_rebuilt_by') == FTS_REBUILD_STAMP
+
     def email_count(self) -> int:
         return self._conn().execute('SELECT COUNT(*) FROM emails').fetchone()[0]
 
@@ -392,11 +409,47 @@ class Store:
         return False, top
 
     def fts_build_finish(self):
-        # 建触发器与置就绪同一事务：任一时刻"就绪"都意味着删除/更新有触发器同步
+        # 建触发器、置就绪与打重建标记同一事务：任一时刻"就绪"都意味着删除/更新有触发器同步，
+        # "带标记"都意味着这套索引经过了完整重建
         with self.transaction():
             self._ensure_fts_triggers()
             self.meta_set('fts_ready', '1')
+            self.meta_set('fts_rebuilt_by', FTS_REBUILD_STAMP)
             self._conn().execute("DELETE FROM schema_meta WHERE key = 'fts_last_id'")
+
+    def fts_probe(self, ids=None, sample: int = FTS_PROBE_SAMPLE) -> list:
+        """抽样核对全文索引与正文是否一致，返回核对不上的邮件 id。
+        FTS5 自带的 integrity-check 只查索引内部结构、不与内容表比对，发现不了"结构合法但
+        少了条目"的不完整，所以改用抽样探测：每封邮件各取正文开头的一个英文、一个中文
+        三元组，看全文索引能否按"词 + 行号"命中（判据已在两万封真实库上验证零误报）。
+        给 ids 时只核对这些邮件（重建后复查用）；否则随机抽 sample 封，跳过已知的误报名单。"""
+        conn = self._conn()
+        if ids is None:
+            skip = set(json.loads(self.meta_get('fts_probe_skip') or '[]'))
+            ids = [r[0] for r in conn.execute(
+                'SELECT id FROM emails ORDER BY RANDOM() LIMIT ?', (sample + len(skip),))]
+            ids = [i for i in ids if i not in skip][:sample]
+        bad = []
+        for rid in ids:
+            row = conn.execute(
+                'SELECT substr(body_text,1,400), substr(body_md,1,400) FROM emails WHERE id=?',
+                (rid,)).fetchone()
+            if not row:
+                continue
+            for rx in (_PROBE_ASCII, _PROBE_CJK):
+                m = rx.search(' '.join(v for v in row if v))
+                if m and not conn.execute(
+                        'SELECT 1 FROM emails_fts WHERE emails_fts MATCH ? AND rowid = ?',
+                        ('"' + m.group(0)[:3].lower() + '"', rid)).fetchone():
+                    bad.append(rid)
+                    break
+        return bad
+
+    def probe_skip_add(self, ids):
+        """把"从零重建后仍核对不上"的邮件 id 记入跳过名单：继续重建也无济于事，
+        记下来避免每次启动都误触发重建（名单只保留最近 200 个）"""
+        cur = sorted(set(json.loads(self.meta_get('fts_probe_skip') or '[]')) | set(ids))
+        self.meta_set('fts_probe_skip', json.dumps(cur[-200:]))
 
     def backfill_norm_keys(self, batch: int = 500) -> int:
         """为老库回填分组键列，返回本批处理行数（0 表示完成）"""

@@ -1119,19 +1119,36 @@ async function refreshExportConfigured() {
   return state.exportConfigured;
 }
 
+// 索引后台任务提示。除了启动期的建索引/重建，启动后的全文索引自检也可能在页面打开很久之后
+// 触发一次重建（期间正文搜索会暂时变慢），所以要一直低频轮询；有任务在跑时才提到 2 秒。
+// migrationNotice 记录"已就哪次运行提示过"（probe / other），避免同一个任务反复弹提示——
+// 启动期任务先建索引后重建全文索引，原因会中途变化，但仍是同一次运行
+let migrationNotice = false;
+
 async function pollMigration() {
+  let wait = 10000;
   try {
-    const s = await api('/api/migration/status');
-    if (s.status !== 'running') return;
-    toast(t('idx.building'));
-    const timer = setInterval(async () => {
-      try {
-        const st = await api('/api/migration/status');
-        if (st.status === 'done') { clearInterval(timer); toast(t('idx.done')); }
-        else if (st.status !== 'running') clearInterval(timer);
-      } catch { clearInterval(timer); }
-    }, 2000);
+    const st = await api('/api/migration/status');
+    const kind = st.reason === 'probe' ? 'probe' : 'other';
+    if (st.status === 'running') {
+      wait = 2000;
+      if (migrationNotice !== kind) {
+        migrationNotice = kind;
+        toast(t(kind === 'probe' ? 'idx.repairing' : 'idx.building'));
+      }
+    } else if (migrationNotice) {
+      const repaired = migrationNotice === 'probe';
+      migrationNotice = false;
+      if (st.status === 'done') {
+        if (repaired && st.probe_bad > 0) toast(t('idx.stillBad', { n: st.probe_bad }));
+        else if (st.error) toast(t('idx.failed', { msg: st.error }));
+        else toast(t(repaired ? 'idx.repaired' : 'idx.done'));
+      } else if (st.status === 'error') {
+        toast(t('idx.failed', { msg: st.error }));
+      }
+    }
   } catch {}
+  setTimeout(pollMigration, wait);
 }
 
 async function init() {

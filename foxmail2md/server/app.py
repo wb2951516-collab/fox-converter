@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 import zipfile
 from pathlib import Path
@@ -21,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from ..core import FoxArchive, count_emails, is_fox_file, parse_mail, export_mail
-from ..core.store import Store, SearchTimeout
+from ..core.store import Store, SearchTimeout, FTS_PROBE_SAMPLE
 from ..config import (load_config, save_config, get_export_dir, get_data_dir,
                       get_db_path)
 
@@ -32,17 +33,42 @@ _store = Store(get_db_path(load_config()))
 
 # 老库升级：后台建覆盖索引（统计聚合 / 头字段搜索）+ 回填分组键 + 构建 FTS trigram 索引；
 # 完成前统计走慢扫描、搜索照常可用，功能均不受影响。
-# rebuilt_fts：本次后台任务是否重建了全文索引（供升级路径回归测试与排障）
+# rebuilt_fts：本次后台任务是否重建了全文索引；reason：触发原因（upgrade 升级 / probe 自检
+# 发现不完整）；probe_bad：最近一次自检核对不上的封数（供升级路径回归测试与排障）
 _migration = {'status': 'idle', 'phase': '', 'done': 0, 'total': 0, 'error': '',
-              'rebuilt_fts': False}
+              'rebuilt_fts': False, 'reason': '', 'probe_bad': 0}
+
+# 启动后延迟多少秒做全文索引抽样自检：避开界面首批请求的磁盘争用；≤0 表示关闭（测试用）
+SELF_CHECK_DELAY = float(os.environ.get('FOX2MD_SELF_CHECK_DELAY', 8))
+
+
+def _fts_rebuild(reason: str):
+    """后台重建全文索引：清空 → 回填分组键 → 分块重建 → 挂触发器并打重建标记"""
+    total = _store.email_count()
+    _migration.update(status='running', phase='prepare', done=0, total=total,
+                      rebuilt_fts=True, reason=reason)
+    t0 = time.time()
+    _store.fts_build_begin()
+    # 1) 分组键回填（快，秒级；分组接口在 norm 就绪前走前端兜底）
+    while True:
+        n = _store.backfill_norm_keys()
+        _migration['done'] += n
+        if n == 0:
+            break
+    # 2) FTS trigram 构建（慢，分块提交，可中断续跑）
+    _migration.update(phase='fts', done=0, total=total)
+    while True:
+        done, top = _store.fts_build_chunk()
+        _migration['done'] = top
+        if done:
+            break
+    _store.fts_build_finish()
+    _migration.update(done=total)
+    print(f'全文索引重建完成（{reason}）：{total} 封，用时 {time.time() - t0:.0f} 秒')
 
 
 def _migration_worker():
     try:
-        # v2.3.3 的迁移线程有缺陷：全文索引已就绪时，仍会把全部邮件往里再灌一遍（检索
-        # 结果不受影响，但索引体积约翻倍）。该线程只建统计索引、从不建头字段索引，所以
-        # "有统计索引而没有可用头字段索引"的库都经过它——必须在下面建索引之前判定
-        stale_fts = _store.has_stats_index() and not _store.has_header_index()
         # 0) 覆盖索引：老库缺一个或两个（或头字段索引定义过旧）。同步建会拖过 launcher 的
         #    20 秒启动监督，故放这里；各是一条原子 DDL，期间读不受影响
         for missing, build in ((_store.has_stats_index, _store.build_stats_index),
@@ -51,44 +77,64 @@ def _migration_worker():
                 _migration.update(status='running', phase='index',
                                   done=0, total=_store.email_count())
                 build()
-        # 1) 全文索引：已就绪且未经过上述缺陷 → 无事可做。
-        #    这里必须返回——下面的分块重建没有就绪保护，对已就绪的索引执行就是重复灌入
-        if _store.fts_ready() and not stale_fts:
-            _migration.update(status='done')
-            return
-        if _store.email_count() == 0:
-            _migration.update(status='done')
-            return
-        total = _store.email_count()
-        _migration.update(status='running', phase='prepare', done=0, total=total,
-                          rebuilt_fts=True)
-        # 未就绪 → 从头建；经 v2.3.3 重复灌入 → 先清空再重建
-        _store.fts_build_begin()
-        # 1) 分组键回填（快，秒级；分组接口在 norm 就绪前走前端兜底）
-        while True:
-            n = _store.backfill_norm_keys()
-            _migration['done'] += n
-            if n == 0:
-                break
-        # 2) FTS trigram 构建（慢，分块提交，可中断续跑）
-        _migration.update(phase='fts', done=0, total=total)
-        while True:
-            done, top = _store.fts_build_chunk()
-            _migration['done'] = top
-            if done:
-                break
-        _store.fts_build_finish()
-        _migration.update(status='done', done=total)
+        # 1) 全文索引：就绪且带重建标记 → 不动；否则后台重建一次。没有标记的都是 v2.3.5
+        #    之前建立的索引，不保证完整（曾发现按词漏结果、原因未能定位；v2.3.3 还会把
+        #    已建好的索引重复灌一遍），一律重建；fts_build_finish 打上标记后此后不再重建
+        if not (_store.fts_ready() and _store.fts_stamped()) and _store.email_count() > 0:
+            _fts_rebuild('upgrade')
+        _migration.update(status='done')
     except Exception as e:
+        traceback.print_exc()  # 后台线程没有调用方，栈只能靠 stderr（冻结后即 app.log）留下
         _migration.update(status='error', error=str(e))
 
 
-if not (_store.fts_ready() and _store.has_stats_index() and _store.has_header_index()):
+def _fts_self_check():
+    """全文索引抽样自检：随机抽若干封，核对索引能否按词命中。发现不一致就在后台重建并
+    复查——日常靠导入触发器维护的索引可能悄悄不完整，而 integrity-check 发现不了。
+    每次进程只做一次；重建后仍核对不上的，说明不是重建能解决的问题，记入跳过名单，
+    避免每次启动都误触发重建。"""
+    t0 = time.time()
+    bad = _store.fts_probe()
+    _migration['probe_bad'] = len(bad)
+    if not bad:
+        print(f'全文索引自检通过（抽样 {FTS_PROBE_SAMPLE} 封以内，用时 {time.time() - t0:.2f} 秒）')
+        return
+    print(f'全文索引自检发现不完整：{len(bad)} 封核对不上，后台重建全文索引')
+    _fts_rebuild('probe')
+    still = _store.fts_probe(ids=bad)
+    _migration.update(status='done', probe_bad=len(still))
+    if still:
+        _store.probe_skip_add(still)
+        _migration.update(error=f'全文索引自检：{len(still)} 封邮件重建后仍核对不上')
+        print(f'全文索引自检：重建后仍有 {len(still)} 封核对不上，已记入跳过名单：{still[:20]}')
+
+
+def _self_check_later():
+    """等启动期的迁移（建索引 / 重建全文索引）结束再做自检：重建期间索引本来就不完整"""
+    try:
+        time.sleep(SELF_CHECK_DELAY)
+        while _migration['status'] == 'running':
+            time.sleep(1)
+        if _store.fts_ready() and _store.email_count() > 0:
+            _fts_self_check()
+    except Exception as e:
+        traceback.print_exc()
+        if _migration['status'] == 'running':
+            _migration.update(status='error', error=str(e))
+        else:
+            _migration.update(error=f'全文索引自检失败：{e}')
+
+
+if not (_store.fts_ready() and _store.fts_stamped()
+        and _store.has_stats_index() and _store.has_header_index()):
     # 老库升级：后台建覆盖索引（统计 / 头字段搜索，含定义过旧需重建的）+ 回填分组键 +
-    # 重建 FTS（全新空库这些都已在 Store 初始化时就位）
+    # 重建全文索引（全新空库这些都已在 Store 初始化时就位）
     _migration.update(status='running', phase='prepare', total=_store.email_count())
     threading.Thread(target=_migration_worker, daemon=True,
                      name='fox2md-migration').start()
+if SELF_CHECK_DELAY > 0:
+    threading.Thread(target=_self_check_later, daemon=True,
+                     name='fox2md-fts-check').start()
 
 WEB_DIR = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent.parent))) / 'web'
 SKILL_DIR = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent.parent))) / 'skill'
@@ -715,7 +761,7 @@ def health():
     不能让它承担聚合（旧版这里做全表 SUM，冷缓存下 7 秒拖住整个启动）。"""
     return {
         'app': 'Fox Converter',
-        'version': '2.3.4',
+        'version': '2.3.5',
         'archives': len(_store.list_archives()),
         'emails': _store.email_count(),
         'auth_required': bool(load_config().get('api_key')),
