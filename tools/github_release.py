@@ -9,32 +9,46 @@ HTTP 走 http.client 连固定字面量 host（api.github.com / uploads.github.c
 """
 import json
 import http.client
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 REPO = 'wb2951516-collab/fox-converter'
-TAG = 'v2.3.2'
+REPO_OWNER = REPO.split('/', 1)[0]   # 取凭据时显式指定账户
+TAG = 'v2.3.3'
 API_HOST = 'api.github.com'          # 固定字面量 host
 UPLOAD_HOST = 'uploads.github.com'   # 固定字面量 host
 ROOT = Path(__file__).resolve().parent.parent
-NOTES = ROOT / 'installer' / 'build' / 'v2.3.2-release-notes.md'
-ASSET = ROOT / 'installer' / 'build' / 'FoxConverter_Setup_v2.3.2.exe'
+NOTES = ROOT / 'installer' / 'build' / 'v2.3.3-release-notes.md'
+ASSET = ROOT / 'installer' / 'build' / 'FoxConverter_Setup_v2.3.3.exe'
 
 
 def gh_token():
-    """从 Git Credential Manager 读 github.com 凭据（仅内存）"""
-    out = subprocess.run(
-        ['git', 'credential', 'fill'], input='protocol=https\nhost=github.com\n\n',
-        capture_output=True, text=True, check=True).stdout
+    """从 Git Credential Manager 读 github.com 凭据（仅内存）。
+
+    必须显式指定账户：本机若存了多个 github.com 账户，不带用户名去取时 GCM 会弹
+    "Select an account" 对话框一直等人点（曾因此整夜挂起）。同时禁用一切交互提示
+    并设超时——取不到就立刻报错，绝不无限等待。
+    """
+    req = f'protocol=https\nhost=github.com\nusername={REPO_OWNER}\n\n'
+    env = {**os.environ, 'GCM_INTERACTIVE': 'never', 'GIT_TERMINAL_PROMPT': '0'}
+    try:
+        r = subprocess.run(['git', 'credential', 'fill'], input=req,
+                           capture_output=True, text=True, timeout=30, env=env)
+    except subprocess.TimeoutExpired:
+        raise SystemExit('读取 GitHub 凭据超时（30 秒）：仍需要交互，已放弃。'
+                         '请在终端手动执行一次 `git credential fill` 完成登录后重试')
+    except subprocess.CalledProcessError as e:
+        raise SystemExit(f'读取 GitHub 凭据失败：{(e.stderr or "")[:200] or e}')
     tok = user = None
-    for line in out.splitlines():
+    for line in r.stdout.splitlines():
         if line.startswith('password='):
             tok = line.split('=', 1)[1]
         elif line.startswith('username='):
             user = line.split('=', 1)[1]
     if not tok:
-        raise SystemExit('GCM 中未找到 github.com 凭据')
+        raise SystemExit(f'GCM 中没有账户 {REPO_OWNER} 的 github.com 凭据')
     return user, tok
 
 
@@ -68,6 +82,8 @@ def api_json(path, token, method='GET', payload=None):
 
 
 def main():
+    # 输出重定向到文件时默认全缓冲——按行刷新，后台运行时日志才可见
+    sys.stdout.reconfigure(line_buffering=True)
     user, token = gh_token()
     print(f'凭据用户: {user}')
 

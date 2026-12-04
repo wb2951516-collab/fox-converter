@@ -30,12 +30,19 @@ app = FastAPI(title='Fox Converter')
 _tasks = {}  # task_id -> {status, progress, total, current_subject, error, source}
 _store = Store(get_db_path(load_config()))
 
-# 老库升级：后台分块回填分组键 + 构建 FTS trigram 索引；完成前搜索自动回退 LIKE
+# 老库升级：后台建统计覆盖索引 + 回填分组键 + 构建 FTS trigram 索引；
+# 完成前统计走慢扫描、搜索自动回退 LIKE，功能均可用
 _migration = {'status': 'idle', 'phase': '', 'done': 0, 'total': 0, 'error': ''}
 
 
 def _migration_worker():
     try:
+        # 0) 统计覆盖索引：v2.3.1 及更早升级上来的老库没有。同步建会拖过 launcher
+        #    的 20 秒启动监督，故放这里；单条 DDL 原子完成，期间读不受影响
+        if not _store.has_stats_index():
+            _migration.update(status='running', phase='index',
+                              done=0, total=_store.email_count())
+            _store.build_stats_index()
         if _store.email_count() == 0:
             _migration.update(status='done')
             return
@@ -62,8 +69,9 @@ def _migration_worker():
         _migration.update(status='error', error=str(e))
 
 
-if not _store.fts_ready():
-    # 老库升级：后台分块回填分组键 + 重建 FTS（空库在 Store 初始化时已置就绪）
+if not _store.fts_ready() or not _store.has_stats_index():
+    # 老库升级：后台建统计覆盖索引 + 回填分组键 + 重建 FTS
+    #（全新空库两者都已在 Store 初始化时就位）
     _migration.update(status='running', phase='prepare', total=_store.email_count())
     threading.Thread(target=_migration_worker, daemon=True,
                      name='fox2md-migration').start()
@@ -693,7 +701,7 @@ def health():
     不能让它承担聚合（旧版这里做全表 SUM，冷缓存下 7 秒拖住整个启动）。"""
     return {
         'app': 'Fox Converter',
-        'version': '2.3.2',
+        'version': '2.3.3',
         'archives': len(_store.list_archives()),
         'emails': _store.email_count(),
         'auth_required': bool(load_config().get('api_key')),

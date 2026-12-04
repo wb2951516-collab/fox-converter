@@ -74,8 +74,6 @@ CREATE INDEX IF NOT EXISTS idx_emails_msgid ON emails(message_id);
 CREATE INDEX IF NOT EXISTS idx_emails_archive ON emails(archive_id);
 CREATE INDEX IF NOT EXISTS idx_emails_archive_date ON emails(archive_id, date_iso);
 CREATE INDEX IF NOT EXISTS idx_archives_path ON archives(source_path);
--- 统计聚合专用覆盖索引：聚合只扫这个瘦索引（~1MB），不触碰 1.4GB 正文列
-CREATE INDEX IF NOT EXISTS idx_emails_stats ON emails(archive_id, has_attachments, attachment_count, raw_size, date_iso);
 CREATE VIRTUAL TABLE IF NOT EXISTS emails_fts USING fts5(
     body_text, body_md,
     content='emails', content_rowid='id',
@@ -113,6 +111,14 @@ INSERT INTO emails (
     raw_size, parse_error, norm_subject, from_key, to_key
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
+
+# 统计聚合专用覆盖索引：聚合只扫这个瘦索引（~1MB），不触碰 GB 级正文列。
+# 不放进 SCHEMA 同步建——已有数据的老库建它要扫全表（万封级冷缓存十余秒），
+# 会拖过 launcher 的 20 秒启动监督；老库由后台线程 build_stats_index() 构建。
+STATS_INDEX_SQL = (
+    'CREATE INDEX IF NOT EXISTS idx_emails_stats '
+    'ON emails(archive_id, has_attachments, attachment_count, raw_size, date_iso)'
+)
 
 # 列表/分组等只需要头字段的场合使用，避免拖出三份正文列
 LIST_COLS = (
@@ -279,6 +285,10 @@ class Store:
         conn.execute('CREATE INDEX IF NOT EXISTS idx_emails_norm_subject ON emails(norm_subject)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_emails_from_key ON emails(from_key)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_emails_to_key ON emails(to_key)')
+        # 统计覆盖索引：空库同步建（零成本，新装用户从第一封起就走瘦索引）；
+        # 已有数据的老库留给后台线程，不在启动路径上扫全表
+        if conn.execute('SELECT COUNT(*) FROM emails').fetchone()[0] == 0:
+            conn.execute(STATS_INDEX_SQL)
         # FTS 就绪状态：纯 meta 状态机（external content 表的 COUNT(*) 会镜像
         # 内容表行数，不能用行数比对判断索引是否与内容同步）。
         # 首次见到新库：空库视为就绪（导入走触发器）；非空即老库，待后台重建。
@@ -296,6 +306,18 @@ class Store:
         """逐条 execute 创建触发器（executescript 会隐式 COMMIT，不能进显式事务）"""
         for stmt in FTS_TRIGGER_STMTS:
             self._conn().execute(stmt)
+
+    # ── 统计覆盖索引（老库升级时由后台线程构建） ──
+    def has_stats_index(self) -> bool:
+        r = self._conn().execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_emails_stats'"
+        ).fetchone()
+        return r is not None
+
+    def build_stats_index(self):
+        """构建统计覆盖索引。单条 DDL 原子完成（中途退出不留半截索引）；
+        构建期间持写锁——WAL 下读不受影响，写操作靠 transaction() 的重试等待。"""
+        self._conn().execute(STATS_INDEX_SQL)
 
     def _drop_fts_triggers(self):
         conn = self._conn()
