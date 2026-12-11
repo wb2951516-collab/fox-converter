@@ -548,6 +548,35 @@ input, select { font: inherit; color: inherit; }
   padding: 6px 10px;
 }
 .reader-content.html-view a { color: var(--primary); }
+/* 远程图片默认换成占位块；没有对应文件的图也换成占位块。
+   深色模式下正文也是放在浅色卡片里，所以这里用固定的浅色 */
+.reader-content.html-view .img-remote,
+.reader-content.html-view .img-missing {
+  display: inline-block;
+  margin: 2px 0;
+  padding: 3px 10px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #64748b;
+  font-size: .75rem;
+  line-height: 1.5;
+  vertical-align: middle;
+}
+/* 正文上方的「显示远程图片」提示条 */
+.remote-img-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  color: #475569;
+  font-size: .8125rem;
+}
 .reader-content.html-view blockquote {
   border-left: 3px solid var(--border-strong);
   margin: 8px 0;
@@ -609,9 +638,14 @@ input, select { font: inherit; color: inherit; }
   font-size: .875rem;
   font-weight: 600;
   color: var(--text-2);
-  padding: 8px 0 14px;
+  padding: 8px 0 6px;
   border-bottom: 1px solid var(--border);
   margin-bottom: 6px;
+}
+.atts-hint {
+  font-size: .75rem;
+  color: var(--text-3);
+  padding: 2px 0 6px;
 }
 .att-row {
   display: flex;
@@ -622,6 +656,10 @@ input, select { font: inherit; color: inherit; }
   border-radius: 8px;
 }
 .att-row:hover { background: var(--surface); }
+/* 点附件行 = 用默认程序打开 */
+.att-row-clickable { cursor: pointer; }
+.att-row-clickable:hover .att-row-name { color: var(--primary); }
+.att-row-clickable:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .att-row-icon { color: var(--text-3); flex-shrink: 0; }
 .att-row-main { flex: 1; min-width: 0; }
 .att-row-name {

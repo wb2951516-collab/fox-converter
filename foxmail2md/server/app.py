@@ -16,13 +16,15 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Query, Body
+from fastapi import FastAPI, HTTPException, Query, Body, Request
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from ..core import FoxArchive, count_emails, is_fox_file, parse_mail, export_mail
-from ..core.store import Store, SearchTimeout, FTS_PROBE_SAMPLE
+from ..core.exporter import write_manifest, _safe_filename
+from ..core.repair import run_repair, REPAIR_STAMP, REPAIR_DONE
+from ..core.store import Store, SearchTimeout, FTS_PROBE_SAMPLE, is_dedup_key
 from ..config import (load_config, save_config, get_export_dir, get_data_dir,
                       get_db_path)
 
@@ -34,9 +36,19 @@ _store = Store(get_db_path(load_config()))
 # 老库升级：后台建覆盖索引（统计聚合 / 头字段搜索）+ 回填分组键 + 构建 FTS trigram 索引；
 # 完成前统计走慢扫描、搜索照常可用，功能均不受影响。
 # rebuilt_fts：本次后台任务是否重建了全文索引；reason：触发原因（upgrade 升级 / probe 自检
-# 发现不完整）；probe_bad：最近一次自检核对不上的封数（供升级路径回归测试与排障）
+# 发现不完整）；probe_bad：最近一次自检核对不上的封数（供升级路径回归测试与排障）；
+# repair：存量修复的摘要（phase=repair 期间界面据此换提示语）
 _migration = {'status': 'idle', 'phase': '', 'done': 0, 'total': 0, 'error': '',
-              'rebuilt_fts': False, 'reason': '', 'probe_bad': 0}
+              'rebuilt_fts': False, 'reason': '', 'probe_bad': 0, 'repair': None}
+
+# "导出目录可以动"的信号：平时置位；后台存量修复整理导出目录期间清除，此时导入、删除存档、
+# 迁移都要等它恢复，避免两边同时动同一批文件
+_export_dir_ready = threading.Event()
+_export_dir_ready.set()
+
+
+def _wait_file_repair(timeout: float = 900.0):
+    _export_dir_ready.wait(timeout)
 
 # 启动后延迟多少秒做全文索引抽样自检：避开界面首批请求的磁盘争用；≤0 表示关闭（测试用）
 SELF_CHECK_DELAY = float(os.environ.get('FOX2MD_SELF_CHECK_DELAY', 8))
@@ -82,6 +94,21 @@ def _migration_worker():
         #    已建好的索引重复灌一遍），一律重建；fts_build_finish 打上标记后此后不再重建
         if not (_store.fts_ready() and _store.fts_stamped()) and _store.email_count() > 0:
             _fts_rebuild('upgrade')
+        # 2) 存量修复：v2.3.5 及之前重复导入遗留的孤儿目录（附件 404 / 破图）、存档内的
+        #    重复邮件、被覆盖的 manifest.json。只移动不删除，去向写进数据目录 logs 下的报告；
+        #    全部做完才打标记，中途失败下次启动重做
+        if _store.meta_get(REPAIR_STAMP) != REPAIR_DONE:
+            _export_dir_ready.clear()
+            try:
+                _migration.update(status='running', phase='repair', done=0, total=0)
+                cfg = load_config()
+                summary = run_repair(_store, get_export_dir(cfg), get_data_dir(cfg) / 'logs')
+                with _store.transaction():
+                    _store.meta_set(REPAIR_STAMP, REPAIR_DONE)
+                summary['finished_at'] = time.time()   # 界面据此判断要不要补一次结果提示
+                _migration['repair'] = summary
+            finally:
+                _export_dir_ready.set()
         _migration.update(status='done')
     except Exception as e:
         traceback.print_exc()  # 后台线程没有调用方，栈只能靠 stderr（冻结后即 app.log）留下
@@ -125,10 +152,19 @@ def _self_check_later():
             _migration.update(error=f'全文索引自检失败：{e}')
 
 
-if not (_store.fts_ready() and _store.fts_stamped()
-        and _store.has_stats_index() and _store.has_header_index()):
+def _needs_background_work() -> bool:
+    """启动后要在后台补做的事：缺覆盖索引 / 全文索引要重建 / 存量修复没做过"""
+    return not (_store.fts_ready() and _store.fts_stamped()
+                and _store.has_stats_index() and _store.has_header_index()
+                and _store.meta_get(REPAIR_STAMP) == REPAIR_DONE)
+
+
+if _store.email_count() == 0 and not _store.list_archives():
+    # 全新空库没有历史遗留，存量修复直接算做过
+    _store.meta_set(REPAIR_STAMP, REPAIR_DONE)
+if _needs_background_work():
     # 老库升级：后台建覆盖索引（统计 / 头字段搜索，含定义过旧需重建的）+ 回填分组键 +
-    # 重建全文索引（全新空库这些都已在 Store 初始化时就位）
+    # 重建全文索引 + 存量修复（全新空库这些都已在 Store 初始化时就位）
     _migration.update(status='running', phase='prepare', total=_store.email_count())
     threading.Thread(target=_migration_worker, daemon=True,
                      name='fox2md-migration').start()
@@ -282,6 +318,7 @@ def _parse_worker(task_id: str, paths: list):
     t0 = time.time()
 
     try:
+        _wait_file_repair()   # 后台正在整理导出目录里的文件时先等它
         for file_index, fox_path in enumerate(paths):
             if task.get('cancelled'):
                 break
@@ -292,17 +329,20 @@ def _parse_worker(task_id: str, paths: list):
                 'subject': '', 'file_status': 'running',
             })
 
-            # 导出目录：按文件名，冲突自动加序号
-            export_dir = _unique_export_dir(export_root, Path(fox_path).stem)
-            att_dir = export_dir / 'attachments'
-            export_dir.mkdir(parents=True, exist_ok=True)
-
-            # 同路径重复导入：复用存档记录
+            # 导出目录：同路径存档已登记且目录还在 → 一律复用原目录（附件必须落在登记
+            # 目录里，界面只认它）；否则按文件名分配不冲突的新目录。先定目录再创建。
+            # v2.3.5 及之前是先建好新目录才发现存档已登记，只把输出目录换回旧的，
+            # 附件目录没跟着换——重复导入的附件因此全写进了没登记的目录。
             existing = _store.get_archive_by_path(fox_path)
+            export_dir = None
             if existing and existing['export_dir']:
                 old_dir = Path(existing['export_dir'])
                 if old_dir.exists():
                     export_dir = old_dir
+            if export_dir is None:
+                export_dir = _unique_export_dir(export_root, Path(fox_path).stem)
+            att_dir = export_dir / 'attachments'
+            export_dir.mkdir(parents=True, exist_ok=True)
             archive_id = _store.insert_archive(
                 name=export_dir.name, source_name=source_name, source_path=fox_path,
                 total_size=os.path.getsize(fox_path), export_dir=str(export_dir),
@@ -311,28 +351,27 @@ def _parse_worker(task_id: str, paths: list):
             archive = FoxArchive(fox_path)
             total = count_emails(fox_path)
             task['total'] = total
-            entries = []
             imported = skipped = errors = 0
-            file_known = []  # 本文件新增的 Message-ID；事务提交后才并入全局集合
+            file_known = set()  # 本文件新增的 Message-ID；事务提交后才并入全局集合
             with _store.transaction():
                 for index, offset, raw in archive:
                     if task.get('cancelled'):
                         break
                     mail = parse_mail(index, offset, raw)
 
-                    # 全局去重：其他存档已导入的邮件跳过
-                    if mail.message_id in known_ids:
+                    # 去重：其他存档已导入的、或本文件前面已经导入的同一封邮件，跳过
+                    if is_dedup_key(mail.message_id) and (
+                            mail.message_id in known_ids or mail.message_id in file_known):
                         skipped += 1
                         task.update({'current': index + 1, 'subject': (mail.subject or '')[:40]})
                         continue
 
                     try:
                         entry = export_mail(mail, export_dir, att_dir)
-                        entries.append(entry)
                         all_files = entry['attachment_files'] + entry.get('inline_files', [])
                         _store.insert_mail(source_name, mail, all_files, entry['md_file'],
                                            archive_id=archive_id)
-                        file_known.append(mail.message_id)
+                        file_known.add(mail.message_id)
                         imported += 1
                     except Exception:
                         errors += 1
@@ -342,9 +381,10 @@ def _parse_worker(task_id: str, paths: list):
             # 整个 .fox 一个事务：到这一步才提交（崩溃/异常时整文件回滚）
             known_ids.update(file_known)
 
-            _store.update_archive_counts(archive_id, imported, skipped)
-            from ..core.exporter import write_manifest
-            write_manifest(export_dir / 'manifest.json', entries, source_name, total)
+            _store.update_archive_counts(archive_id, skipped)
+            # 清单以库为准：同一存档重复导入是累加的，只写本次的条目会把之前的覆盖掉
+            write_manifest(export_dir / 'manifest.json', _store.manifest_entries(archive_id),
+                           source_name, total)
             task['file_status'] = 'cancelled' if task.get('cancelled') else 'done'
             task['imported'] = task.get('imported', 0) + imported
             task['skipped'] = task.get('skipped', 0) + skipped
@@ -465,6 +505,7 @@ def delete_archive(archive_id: int):
     arc = _store.get_archive(archive_id)
     if not arc:
         raise HTTPException(404, '存档不存在')
+    _wait_file_repair()
     export_dir = _store.delete_archive(archive_id)
     removed = ''
     if export_dir and Path(export_dir).exists():
@@ -556,6 +597,7 @@ def mail_cleanup_delete(body: dict = Body(...)):
     mails = _store.get_mails_by_ids(ids)
     if not mails:
         raise HTTPException(404, '所选邮件不存在（可能已被删除）')
+    _wait_file_repair()
 
     freed = 0
     if mode == 'full':
@@ -753,6 +795,85 @@ def download_attachments_zip(mail_id: int):
         background=BackgroundTask(os.unlink, tmp_path))
 
 
+# ── 点击打开 ─────────────────────────────────────────────────────────────────
+# 点击附件 = 用系统默认程序打开它的临时副本（导出目录里的原文件不动）。副本打上
+# "来自网络"标记（Zone.Identifier）：系统据此让 Office/PDF 阅读器以受保护视图打开、
+# 对高危类型弹窗确认——与从浏览器下载下来的文件同级。临时副本在下次启动时清理。
+_OPEN_TMP_ROOT = Path(tempfile.gettempdir()) / 'FoxConverter' / 'open'
+# 与浏览器下载的文件一致的内容（按字节写：文本模式在 Windows 上会把 \r\n 写成 \r\r\n）
+_ZONE_ID_CONTENT = b'[ZoneTransfer]\r\nZoneId=3\r\n'
+# 能直接运行的类型不自动打开："来自网络"标记挡不住它们执行，改走下载由用户自己确认
+_UNSAFE_OPEN_EXTS = {
+    '.exe', '.bat', '.cmd', '.com', '.msi', '.msp', '.mst', '.scr', '.pif', '.cpl',
+    '.hta', '.jar', '.js', '.jse', '.vbs', '.vbe', '.wsf', '.wsh', '.ps1', '.psm1',
+    '.ps1xml', '.lnk', '.reg', '.inf', '.scf', '.msc', '.gadget', '.application',
+    '.appref-ms', '.xbap', '.py', '.pyw', '.pyc', '.pyz',
+}
+
+
+def _mark_from_web(path: Path) -> bool:
+    """写入"来自网络"标记（NTFS 备用数据流 Zone.Identifier）。只处理本程序临时目录里的
+    文件。非 NTFS 或被安全软件拦截时写不上，返回 False（此时等同从导出目录里直接打开，
+    本来也没有标记）"""
+    try:
+        # 先确认这个文件确实在临时目录里（不在就拒绝），再在目录内拼出数据流的名字：
+        # 副本名 → 副本名:Zone.Identifier
+        rel = path.resolve().relative_to(_OPEN_TMP_ROOT.resolve())
+        (_OPEN_TMP_ROOT / rel.parent / (rel.name + ':Zone.Identifier')).write_bytes(_ZONE_ID_CONTENT)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _cleanup_open_tmp():
+    """清掉以前点击打开留下的临时副本（正被别的程序占用的删不掉，跳过即可）"""
+    shutil.rmtree(_OPEN_TMP_ROOT, ignore_errors=True)
+
+
+threading.Thread(target=_cleanup_open_tmp, daemon=True, name='fox2md-tmpclean').start()
+
+
+@app.post('/api/mails/{mail_id}/attachments/open')
+def open_attachment(request: Request, mail_id: int, body: dict = Body(...)):
+    """用系统默认程序打开一个附件的临时副本。
+
+    这是桌面上的动作，只对界面（同源请求）开放，不提供给智能体调用；
+    rel 必须是该邮件登记的附件路径（不接受任意路径）。"""
+    port_now = load_config().get('port', 8732)
+    if request.headers.get('origin', '') not in (f'http://127.0.0.1:{port_now}',
+                                                 f'http://localhost:{port_now}'):
+        raise HTTPException(403, '仅界面内可调用')
+    rel = str(body.get('rel') or '').strip()
+    view = _store.get_mail_attachment_view(mail_id)
+    if not view:
+        raise HTTPException(404, '邮件不存在')
+    files = view['attachment_files'] or []
+    if rel not in files:
+        raise HTTPException(400, '附件不属于这封邮件')
+    if Path(rel).suffix.lower() in _UNSAFE_OPEN_EXTS:
+        raise HTTPException(415, '这类文件可能包含可执行的程序，请下载后确认安全再打开')
+    full = _resolve_export_file(
+        rel, view.get('export_dir'),
+        [a.get('export_dir') for a in _store.list_archives() if a.get('export_dir')])
+    if not full:
+        raise HTTPException(404, '附件文件不存在')
+    # 用邮件里原始的文件名（存盘名可能被截短过）；内嵌图没有登记原名，用存盘名
+    i = files.index(rel)
+    names = view['attachment_names']
+    tmp_name = _safe_filename(names[i] if i < len(names) else Path(rel).name, maxlen=120)
+    tmp_dir = _OPEN_TMP_ROOT / uuid.uuid4().hex[:12]
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp = tmp_dir / tmp_name
+    shutil.copyfile(str(full), str(tmp))
+    protected = _mark_from_web(tmp)
+    try:
+        os.startfile(str(tmp))
+    except OSError as e:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise HTTPException(500, f'系统没有能打开它的程序（{e}）')
+    return {'name': tmp_name, 'protected': protected}
+
+
 
 # ── 设置 ─────────────────────────────────────────────────────────────────────
 @app.get('/api/health')
@@ -761,7 +882,7 @@ def health():
     不能让它承担聚合（旧版这里做全表 SUM，冷缓存下 7 秒拖住整个启动）。"""
     return {
         'app': 'Fox Converter',
-        'version': '2.3.5',
+        'version': '2.3.6',
         'archives': len(_store.list_archives()),
         'emails': _store.email_count(),
         'auth_required': bool(load_config().get('api_key')),
@@ -904,6 +1025,7 @@ def migrate(body: dict = Body(...)):
     data_dir: 在线复制数据库并即时切换（无需重启）。
     export_dir: 旧目录存在且有文件→后台复制后切换；旧目录不存在/为空→直接切换。
     """
+    _wait_file_repair()
     cfg = load_config()
     result = {}
 

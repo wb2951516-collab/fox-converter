@@ -183,6 +183,13 @@ class SearchTimeout(Exception):
     """查询超出时间预算被主动中断（progress_handler 触发 interrupt）"""
 
 
+def is_dedup_key(message_id: str) -> bool:
+    """这个 Message-ID 能否用来判断"同一封邮件"：只认邮件自带的 Message-ID。
+    解析不出 Message-ID 时按开头内容生成的 auto- 兜底 id 不算——开头相同的
+    不同邮件会撞 id，按它去重会把不同的邮件当成重复丢掉"""
+    return bool(message_id) and not message_id.startswith('auto-')
+
+
 class Store:
     """SQLite 邮件存储（线程本地持久连接 + 显式事务）"""
 
@@ -523,10 +530,14 @@ class Store:
             )
             return cur.lastrowid
 
-    def update_archive_counts(self, archive_id, email_total, skipped):
+    def update_archive_counts(self, archive_id, skipped):
+        """更新存档的邮件数与本次导入跳过的重复数。邮件数取库内实际登记数——
+        同一存档重复导入是累加的，记"本次导入数"会把存档邮件数覆盖成一个偏小的值"""
         with self.transaction():
-            self._conn().execute('UPDATE archives SET email_total=?, skipped=? WHERE id=?',
-                                 (email_total, skipped, archive_id))
+            self._conn().execute(
+                'UPDATE archives SET email_total='
+                '(SELECT COUNT(*) FROM emails WHERE archive_id = archives.id), skipped=? '
+                'WHERE id=?', (skipped, archive_id))
 
     def list_archives(self):
         rows = self._conn().execute('''
@@ -614,11 +625,14 @@ class Store:
         return arc['export_dir'] if arc else None
 
     def known_message_ids(self):
-        """全局 Message-ID 集合（跨存档去重用）"""
-        rows = self._conn().execute(
-            "SELECT message_id FROM emails WHERE message_id LIKE '<%'"
-        ).fetchall()
-        return {r['message_id'] for r in rows}
+        """全局 Message-ID 集合（跨存档去重用）。
+
+        只收邮件自带的 Message-ID（见 is_dedup_key），不限定尖括号格式：Foxmail 自己
+        生成的 `tencent_xxx@qq.com` 这类不带尖括号的也是真实 Message-ID，旧实现只认
+        `<…>`，同一封邮件换个存档再导一遍就会重复入库。"""
+        return {r['message_id'] for r in self._conn().execute(
+            "SELECT message_id FROM emails WHERE message_id IS NOT NULL AND message_id <> ''"
+        ).fetchall() if is_dedup_key(r['message_id'])}
 
     def clear_source(self, source_file: str):
         """清除某源文件的所有已索引邮件（重新解析前调用；FTS 由触发器同步）"""
@@ -641,6 +655,40 @@ class Store:
             norm_subject_key(mail.subject), addr_key(mail.from_), addr_key(mail.to),
         ))
         return cur.lastrowid
+
+    def manifest_entries(self, archive_id: int) -> list:
+        """按库里的登记信息生成某个存档的 manifest 条目（与导入时 export_mail 产出的
+        条目同构）。重复导入是累加的，清单必须以库为准才是完整的。
+        attachment_files 列里附件在前、内嵌图在后，按 attachment_count 切开还原两个字段。"""
+        rows = self._conn().execute(
+            'SELECT mail_index, message_id, subject, from_addr, to_addr, cc_addr, '
+            'date_iso, date_text, has_attachments, attachment_count, attachment_files, '
+            'md_file, source_offset, raw_size, parse_error '
+            'FROM emails WHERE archive_id = ? ORDER BY mail_index, id', (archive_id,)).fetchall()
+        out = []
+        for r in rows:
+            files = json.loads(r['attachment_files'] or '[]')
+            n = r['attachment_count'] or 0
+            md_name = r['md_file'] or ''
+            out.append({
+                'index': r['mail_index'],
+                'message_id': r['message_id'],
+                'subject': r['subject'],
+                'from': r['from_addr'] or '',
+                'to': r['to_addr'] or '',
+                'cc': r['cc_addr'] or '',
+                'date': r['date_iso'] or r['date_text'] or '',
+                'has_attachments': bool(r['has_attachments']),
+                'attachment_count': n,
+                'attachment_files': files[:n],
+                'inline_files': files[n:],
+                'md_file': md_name,
+                'text_file': f'plaintext/{Path(md_name).name[:-3]}.txt' if md_name else '',
+                'source_offset': r['source_offset'],
+                'raw_size': r['raw_size'],
+                'parse_error': r['parse_error'],
+            })
+        return out
 
     # ── 列表 / 搜索 / 分组 ──
     def _scope_cond(self, source_file: str, archive_id: int):

@@ -23,11 +23,14 @@ Fox Converter 在本地把 .fox 拆开——里面其实是标准的邮件数据
 ## 功能
 
 - **一键导入**：支持选择多个 .fox 文件或整个文件夹，批量转换带双层进度
-- **本地阅读界面**：邮件列表（中文全文搜索 / 按主题-发件人-收件人分组）+ 三种正文视图（原文 / Markdown / 纯文本）+ 附件单独下载或一键打包 zip
+- **本地阅读界面**：邮件列表（中文全文搜索 / 按主题-发件人-收件人分组）+ 三种正文视图（原文 / Markdown / 纯文本）+ 附件点击直接打开、单独下载或一键打包 zip
 - **为大体量优化（v2.3.4）**：分层搜索——打字时即搜主题/发件人（约 40ms，刚打开应用后的第一次约 0.3 秒），停顿后自动补正文搜索，回车搜到底；正文全文走 SQLite FTS5 trigram 索引，分组在 SQL 端全量完成不再截断，统计走覆盖索引；导入按存档文件批量提交，两万封级存档打开即用、打字不卡
 - **全文索引有兜底（v2.3.5）**：从旧版本升级时在后台把全文索引完整重建一次；之后每次启动后台随机抽样核对，发现不一致自动重建并提示——避免"正文里明明有、却搜不到"
+- **附件与图片修好了（v2.3.6）**：修复"重复导入同一个存档后，附件下载失败、正文里的图片显示不出来"——附件现在始终落在存档登记的目录里，存档内重复的邮件导入时自动去重。从旧版本升级后，首次启动在后台把以前散落的附件归并回原处；对不上任何邮件的文件移到 `导出文件\_孤儿文件_待确认`，**只移动、不删除**，每个文件的去向记在数据目录 `logs\repair-report-*.json`。各存档的 `manifest.json` 一并按数据库重建
+- **点击附件直接打开（v2.3.6）**：在「附件」页点一下附件名，就用系统默认程序打开它的临时副本（带"来自网络"保护标记，原文件不动；可执行程序与脚本类不会自动打开，请下载后自行确认），「下载」按钮照旧
+- **远程图片默认不加载（v2.3.6）**：打开邮件不会向发件方暴露"这封已读"；需要时点正文上方的「显示远程图片」。邮件自带的内嵌图照常显示。另外，主题的深浅切换现在即时生效
 - **结构化导出**：`markdown/`（YAML front matter）+ `plaintext/`（含邮件头摘要的 txt）+ `attachments/`，`manifest.json` 索引全部邮件——直接对接 openclaw / WinClaw 等 AI 工具的 RAG 流程
-- **存档管理**：已导入存档独立管理，跨存档 Message-ID 去重，按存档删除
+- **存档管理**：已导入存档独立管理，跨存档与存档内 Message-ID 去重，按存档删除
 - **存储位置自定义**：数据库与导出文件可放到任意磁盘，支持在线迁移
 - **查找清理**：按发件人 / 主题 / 日期区间 / 大小筛选，双模式删除（连文件删除 / 仅移出索引）
 - **Agent 接入**：内置技能生成器，智能体（WinClaw / Claude 等）复制提示词即可接入，读取邮件内容
@@ -35,7 +38,7 @@ Fox Converter 在本地把 .fox 拆开——里面其实是标准的邮件数据
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/wb2951516-collab/fox-converter/releases) 下载 `FoxConverter_Setup_v2.3.5.exe` 安装（无需管理员权限）
+1. 从 [Releases](https://github.com/wb2951516-collab/fox-converter/releases) 下载 `FoxConverter_Setup_v2.3.6.exe` 安装（无需管理员权限）
 2. 首次打开：按引导把存储位置设到空间够的盘（不设置无法导入）
 3. 点「导入 .fox 文件」，选择存档，等待转换完成
 4. 开始阅读、搜索，或把导出目录接入你的 AI 工具
@@ -108,18 +111,21 @@ Foxmail's archive feature (.fox files) is a closed format with no official expor
 ### Features
 
 - Batch import of .fox files (multi-select or whole folders) with dual-level progress
-- Local web UI: mail list (Chinese full-text search, grouping by subject/sender/recipient), original HTML / Markdown / plain-text views, per-attachment downloads or one-click zip of all
+- Local web UI: mail list (Chinese full-text search, grouping by subject/sender/recipient), original HTML / Markdown / plain-text views; attachments open with one click, download individually, or zip in one go
 - Tuned for large archives (v2.3.4): tiered search — typing searches subject/sender instantly (~40ms; ~0.3s for the first search right after launch), pauses add body search automatically, Enter searches the full body; body indexed via SQLite FTS5 trigram, SQL-side grouping, covering-index stats, per-file batched imports — a 20k-email archive opens instantly and keeps up with your typing
 - Full-text index safety net (v2.3.5): upgrading from an older version rebuilds the full-text index once in the background; every launch then spot-checks a random sample and rebuilds automatically (with a notice) if anything is missing — no more "it's in the body but search can't find it"
+- Attachments & images fixed (v2.3.6): re-importing the same archive used to break attachment downloads and inline images — attachments now always land in the archive's registered folder, and duplicates within one archive are skipped on import. After upgrading, the first launch merges previously stranded attachments back into place in the background; files that belong to no email are moved to `_孤儿文件_待确认` under the export folder — **moved, never deleted**, with every move logged to `logs\repair-report-*.json` in the data folder. Each archive's `manifest.json` is rebuilt from the database
+- Open attachments with one click (v2.3.6): click an attachment on the Attachments tab to open a temporary copy with its default app (marked as "from the web", original untouched; executables and scripts are never auto-opened — download those and check them yourself). The Download button is still there
+- Remote images blocked by default (v2.3.6): opening a mail no longer tells the sender you read it; click “Show remote images” above the body when you want them. Images embedded in the mail display as before. Light/dark theme switching is now instant
 - Structured export: `markdown/` + `plaintext/` + `attachments/` + `manifest.json` — ready for openclaw / WinClaw / Claude RAG workflows
-- Archive management with cross-archive Message-ID dedup, per-archive deletion
+- Archive management with cross-archive and in-archive Message-ID dedup, per-archive deletion
 - Relocatable data & export directories with online migration
 - Conditional find & cleanup with two delete modes (index-only / full wipe)
 - Built-in agent skill generator (API key auth, AgentSkills-compatible)
 
 ### Quick start
 
-Download `FoxConverter_Setup_v2.3.5.exe` from [Releases](https://github.com/wb2951516-collab/fox-converter/releases), install (no admin required), point the storage location to a roomy drive, and import your `.fox` archives. A sample archive ([examples/demo.fox](examples/demo.fox), 3 fictional emails) is included for a quick tour.
+Download `FoxConverter_Setup_v2.3.6.exe` from [Releases](https://github.com/wb2951516-collab/fox-converter/releases), install (no admin required), point the storage location to a roomy drive, and import your `.fox` archives. A sample archive ([examples/demo.fox](examples/demo.fox), 3 fictional emails) is included for a quick tour.
 
 ### How it works
 

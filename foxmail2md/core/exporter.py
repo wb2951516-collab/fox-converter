@@ -15,22 +15,40 @@ _UNRESOLVED_CID_RE = re.compile(
 _LEFTOVER_CID_RE = re.compile(r'cid:[^\s"\'<>)\]]+', re.I)
 
 
-def _safe_filename(name: str, maxlen: int = 60) -> str:
-    """清洗文件名：去除非法字符、控制长度"""
+def _safe_filename(name: str, maxlen: int = 60, keep_ext: bool = True) -> str:
+    """清洗文件名：去除非法字符、控制长度。
+
+    keep_ext：超长截断时保留扩展名（否则长文件名的附件存盘后没有扩展名，在资源
+    管理器里双击打不开）。只认 1~8 个字符的"像扩展名"的结尾；主题之类的整句
+    文本可能恰好以 `.xxx` 结尾，调用方传 keep_ext=False 按原样截断。
+
+    结尾不带点和空格：Windows 存盘时会悄悄去掉它们，登记的名字就和磁盘上的对不上。
+    """
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name)
     name = re.sub(r'\s+', ' ', name).strip()
     name = name.strip('. ')
     if len(name) > maxlen:
-        name = name[:maxlen].strip()
+        stem, ext = os.path.splitext(name)
+        if keep_ext and 0 < len(ext) <= 8:
+            head = stem[:maxlen - len(ext)].strip().strip('. ')
+            name = (head or 'untitled') + ext
+        else:
+            name = name[:maxlen].strip().rstrip('. ')
     return name or 'untitled'
+
+
+def msg_hash(message_id: str, offset: int = 0, raw_size: int = 0) -> str:
+    """邮件唯一短 hash（用于附件目录名）：Message-ID 的 md5 前 12 位；
+    没有 Message-ID 时退回"偏移:大小"（存量修复模块靠它反查邮件目录）"""
+    src = (message_id or '').encode('utf-8')
+    if not src:
+        src = f'{offset}:{raw_size}'.encode()
+    return hashlib.md5(src).hexdigest()[:12]
 
 
 def _msg_hash(mail: Mail) -> str:
     """生成邮件唯一短 hash（用于附件目录名与去重）"""
-    src = (mail.message_id or '').encode('utf-8')
-    if not src:
-        src = f'{mail.offset}:{mail.raw_size}'.encode()
-    return hashlib.md5(src).hexdigest()[:12]
+    return msg_hash(mail.message_id, mail.offset, mail.raw_size)
 
 
 def _build_front_matter(mail: Mail, rel_paths: dict) -> str:
@@ -76,7 +94,8 @@ def export_mail(mail: Mail, out_dir: Path, att_dir: Path) -> dict:
         date_part = mail.date_iso[:10].replace('-', '')
     else:
         date_part = 'nodate'
-    subject_safe = _safe_filename(mail.subject or '无主题')
+    # 主题是整句文本，结尾可能恰好是「.xxx」，不当扩展名保留
+    subject_safe = _safe_filename(mail.subject or '无主题', keep_ext=False)
     md_name = f'{date_part}_{subject_safe}_{h}.md'
     md_path = out_dir / md_name
     # 同 Message-ID 的邮件在存档中出现多次时避免同名覆盖

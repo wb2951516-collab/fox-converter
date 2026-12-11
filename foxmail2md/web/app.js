@@ -465,6 +465,7 @@ function renderBody() {
         </div>
       </div>
       <div class="reader-content html-view">${sanitizeHtml(mail.body_html, mail.id) || t('reader.emptyBody')}</div>`;
+    mountRemoteImageBar(body.querySelector('.html-view'));
   } else if (view === 'md') {
     body.innerHTML = `<pre class="md-view">${esc(mail.body_md || '')}</pre>`;
   } else if (view === 'text') {
@@ -472,8 +473,20 @@ function renderBody() {
   } else if (view === 'atts') {
     if (!mail.attachment_names.length) { state.currentView = 'html'; return renderBody(); }
     body.innerHTML = renderAttachmentsView(mail);
+    // 点附件行 = 用默认程序打开（临时副本）；「下载」按钮单独响应，不触发打开
     body.querySelectorAll('[data-att-index]').forEach((el) => {
-      el.addEventListener('click', () => triggerDownload(mail, +el.dataset.attIndex));
+      el.addEventListener('click', () => triggerOpen(mail, +el.dataset.attIndex));
+      el.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Enter' && ev.key !== ' ') return;
+        ev.preventDefault();
+        triggerOpen(mail, +el.dataset.attIndex);
+      });
+    });
+    body.querySelectorAll('[data-dl-index]').forEach((el) => {
+      el.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        triggerDownload(mail, +el.dataset.dlIndex);
+      });
     });
     const dlAll = body.querySelector('#dlAllBtn');
     if (dlAll) dlAll.addEventListener('click', () => triggerDownloadAll(mail));
@@ -481,18 +494,48 @@ function renderBody() {
   body.scrollTop = 0;
 }
 
+/* 远程图片默认不加载：在正文顶部放一条「显示远程图片」，点一次才把地址填回去 */
+function mountRemoteImageBar(content) {
+  if (!content) return;
+  const boxes = [...content.querySelectorAll('.img-remote[data-remote-src]')];
+  const styled = [...content.querySelectorAll('[data-remote-style]:not(.img-remote)')];
+  if (!boxes.length && !styled.length) return;
+  const bar = document.createElement('div');
+  bar.className = 'remote-img-bar';
+  bar.innerHTML = `<span>${esc(t('img.remoteCount', { n: boxes.length + styled.length }))}</span><button class="btn btn-sm">${esc(t('img.showRemote'))}</button>`;
+  bar.querySelector('button').addEventListener('click', () => {
+    // 占位块换回真正的图片：地址、alt、尺寸、样式都从 data 属性里取回
+    boxes.forEach((box) => {
+      const img = document.createElement('img');
+      img.referrerPolicy = 'no-referrer';
+      img.setAttribute('src', box.dataset.remoteSrc || '');
+      for (const k of ['alt', 'width', 'height', 'style']) {
+        const v = box.getAttribute('data-remote-' + k);
+        if (v) img.setAttribute(k, v);
+      }
+      box.replaceWith(img);
+    });
+    styled.forEach((el) => {
+      el.setAttribute('style', el.dataset.remoteStyle || '');
+      el.removeAttribute('data-remote-style');
+    });
+    bar.remove();
+  });
+  content.prepend(bar);
+}
+
 function renderAttachmentsView(mail) {
   const rows = mail.attachment_names.map((name, i) => {
     const rel = mail.attachment_files[i] || '';
     const ext = String(name).split('.').pop().toUpperCase().slice(0, 5);
     return `
-      <div class="att-row">
+      <div class="att-row att-row-clickable" data-att-index="${i}" role="button" tabindex="0" title="${esc(t('atts.open'))}">
         <svg class="att-row-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="20" height="20"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6"/></svg>
         <div class="att-row-main">
           <div class="att-row-name" title="${esc(name)}">${esc(name)}</div>
           <div class="att-row-sub">${esc(ext)} · ${esc(rel)}</div>
         </div>
-        <button class="btn btn-sm" data-att-index="${i}">
+        <button class="btn btn-sm" data-dl-index="${i}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" width="15" height="15"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
           ${t('atts.download')}
         </button>
@@ -501,6 +544,7 @@ function renderAttachmentsView(mail) {
   return `
     <div class="reader-content atts-view">
       <div class="atts-title">${t('atts.count', { n: mail.attachment_names.length })}</div>
+      <div class="atts-hint">${t('atts.openHint')}</div>
       <div class="atts-list">${rows}</div>
       <div style="margin-top:12px">
         <button class="btn btn-sm" id="dlAllBtn">
@@ -533,29 +577,130 @@ function triggerDownloadAll(mail) {
   toast(t('atts.dlAllStart'));
 }
 
-/* 防 XSS + 内嵌图片改为 API 路径 */
+/* 点击打开：后端把附件复制到临时目录、打上"来自网络"标记，再交给系统默认程序 */
+async function triggerOpen(mail, i) {
+  const rel = mail.attachment_files[i];
+  if (!rel) return;
+  try {
+    const r = await api(`/api/mails/${mail.id}/attachments/open`, {
+      method: 'POST', body: JSON.stringify({ rel }),
+    });
+    toast(t('atts.openStart', { name: r.name || mail.attachment_names[i] || rel }));
+  } catch (e) {
+    toast(e.message || t('op.fail', { msg: '' }));   // 后端的说明本身就是给用户看的话
+  }
+}
+
+/* 防 XSS + 内嵌图片改为 API 路径；远程图片默认挂起；没有对应文件的换成占位块 */
+// 样式里的 url(...)：data: 保留，其余（远程地址、会解析到本机服务的相对地址）先换成 none
+const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)/gi;
+const REMOTE_CSS_URL = /url\(\s*(?:"|')?(?:https?:)?\/\//i;
+const CSS_DATA_URL = /url\(\s*(?:"data:[^"]*"|'data:[^']*'|data:[^)"'\s]*)\s*\)/gi;
+// 会向外取资源的函数（出现任何一个都要走一遍清洗）；反斜杠是 CSS 转义，可能把函数名或地址藏起来
+const CSS_FETCH = /\\|url\(|image-set\(|image\(|cross-fade\(|element\(|paint\(|src\(/i;
+// 清洗之后不该再出现的：url() 该换的都换成了 none，还留着就是正则没吃干净
+const CSS_FETCH_LEFT = /url\(|image\(|element\(|paint\(|src\(/i;
+
+function neutralizeCssUrls(css) {
+  return css.replace(CSS_URL, (whole, a, b, c) =>
+    (/^data:/i.test((a ?? b ?? c ?? '').trim()) ? whole : 'none'));
+}
+
+/* 把 CSS 转义还原成普通字符，只用来判断："url(\68 ttp://x)"（\68 = h）和
+   "\75 rl(x)"（\75 = u）浏览器照常解析，正则却认不出 */
+function cssUnescape(css) {
+  return css
+    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_, h) => {
+      const cp = parseInt(h, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : '\ufffd';
+    })
+    .replace(/\\(.)/gs, '$1');
+}
+
+/* 清洗一个 style 值。返回 null = 这个 style 整个不要：取图函数没吃干净的时候，
+   宁可少点样式，也不给远程资源留口子 */
+function cleanStyle(original) {
+  if (!CSS_FETCH.test(original)) return original;
+  const css = neutralizeCssUrls(original);
+  const probe = cssUnescape(css).replace(CSS_DATA_URL, '');
+  if (CSS_FETCH_LEFT.test(probe)) return null;
+  // image-set 的括号里可以直接写字符串地址（不经 url()）：它和引号一起出现就不留这个 style
+  if (/image-set\(/i.test(probe) && /["']/.test(probe)) return null;
+  return css;
+}
+
+function applyCleanStyle(el, original) {
+  if (!original) return;
+  const css = cleanStyle(original);
+  if (css === null) el.removeAttribute('style');
+  else if (css !== original) el.setAttribute('style', css);
+}
+
 function sanitizeHtml(html, mailId) {
   if (!html) return '';
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
   const allowed = new Set(['P','BR','DIV','SPAN','B','STRONG','I','EM','U','S','H1','H2','H3','H4','H5','H6','UL','OL','LI','TABLE','THEAD','TBODY','TR','TD','TH','A','IMG','BLOCKQUOTE','PRE','CODE','FONT','HR','CENTER','SUB','SUP']);
   const dropWithContent = new Set(['STYLE','SCRIPT','HEAD','META','LINK','TITLE','OBJECT','EMBED','IFRAME','FORM','INPUT','BUTTON','SELECT','TEXTAREA','SVG','MATH']);
+  const handleImg = (img) => {
+    let src = (img.getAttribute('src') || '').trim();
+    // 只留 alt / width / height / style；事件属性、srcset 等一律去掉
+    for (const attr of [...img.attributes]) {
+      const n = attr.name.toLowerCase();
+      if (n !== 'alt' && n !== 'width' && n !== 'height' && n !== 'style') img.removeAttribute(n);
+    }
+    const st = img.getAttribute('style');
+    if (src.startsWith('//')) src = 'https:' + src;   // 协议相对地址：按本页解析会打到本机服务
+    if (src.startsWith('attachments/')) {
+      applyCleanStyle(img, st);
+      img.setAttribute('src', `/api/attachment/${mailId}/${src}`);
+      return;
+    }
+    if (/^data:image\//i.test(src)) {
+      applyCleanStyle(img, st);
+      img.setAttribute('src', src);                   // 邮件自带的内嵌图，不联网，直接显示
+      return;
+    }
+    if (/^https?:\/\//i.test(src)) {
+      // 远程图片：默认不加载——一加载就等于向发件方报告"这封邮件已被打开"。
+      // 换成占位块；地址和原有的 alt / 尺寸 / 样式存在 data 属性里，
+      // 等用户点「显示远程图片」再换回 <img>
+      const box = document.createElement('span');
+      box.className = 'img-remote';
+      box.setAttribute('data-remote-src', src);
+      for (const k of ['alt', 'width', 'height', 'style']) {
+        const v = img.getAttribute(k);
+        if (v) box.setAttribute('data-remote-' + k, v);
+      }
+      box.textContent = t('img.remote');
+      img.replaceWith(box);
+      return;
+    }
+    // 其余（发件人电脑上的本地路径、已失效的 cid: 等）没有对应文件，换成占位块
+    const box = document.createElement('span');
+    box.className = 'img-missing';
+    box.textContent = t('img.missing');
+    img.replaceWith(box);
+  };
   const walk = (node) => {
     for (const child of [...node.children]) {
       const tag = child.tagName.toUpperCase();
       if (dropWithContent.has(tag)) { child.remove(); continue; }
       if (!allowed.has(tag)) { child.replaceWith(...child.childNodes); walk(node); continue; }
+      if (tag === 'IMG') { handleImg(child); continue; }
       for (const attr of [...child.attributes]) {
         const n = attr.name.toLowerCase();
-        if (n === 'src' && tag === 'IMG') {
-          if (attr.value.startsWith('attachments/')) {
-            child.setAttribute('src', `/api/attachment/${mailId}/${attr.value}`);
-          } else {
-            child.removeAttribute(n);
+        if (n === 'style') {
+          // attr.value 是活的引用：改写 style 之后它就变了，必须先取原始值
+          const original = attr.value;
+          applyCleanStyle(child, original);
+          if (REMOTE_CSS_URL.test(original)) {
+            // 样式里的远程背景图：同样先撤掉，原件存在 data 属性里，点「显示远程图片」时还原
+            child.setAttribute('data-remote-style', original);
           }
         } else if (n === 'href' && tag === 'A') {
           if (/^(https?:|mailto:|#)/i.test(attr.value) === false) child.removeAttribute(n);
-        } else if (n !== 'style' && n !== 'colspan' && n !== 'rowspan') {
+        } else if (n !== 'colspan' && n !== 'rowspan') {
           child.removeAttribute(n);
         }
       }
@@ -932,11 +1077,14 @@ async function pollExportSize() {
 }
 
 async function saveSettings() {
+  const theme = $('#settingTheme').value;
+  const accent = $('#settingAccent').value;
+  applyTheme(theme, accent);   // 当场生效（以前只保存不应用，要离开设置页再回来才变色）
   await api('/api/settings', {
     method: 'PUT',
     body: JSON.stringify({
-      theme: $('#settingTheme').value,
-      accent_color: $('#settingAccent').value,
+      theme,
+      accent_color: accent,
       browser: $('#settingBrowser').value,
     }),
   });
@@ -1121,34 +1269,51 @@ async function refreshExportConfigured() {
 
 // 索引后台任务提示。除了启动期的建索引/重建，启动后的全文索引自检也可能在页面打开很久之后
 // 触发一次重建（期间正文搜索会暂时变慢），所以要一直低频轮询；有任务在跑时才提到 2 秒。
-// migrationNotice 记录"已就哪次运行提示过"（probe / other），避免同一个任务反复弹提示——
-// 启动期任务先建索引后重建全文索引，原因会中途变化，但仍是同一次运行
-let migrationNotice = false;
+// migrationNotice 记录"已就哪一类任务提示过"（probe / repair / other）：同一个阶段不反复弹
+// 提示；同一次运行里先后进入不同阶段（建索引 → 整理文件）时各提示一次
+let migrationNotice = null;
+let repairSummaryShown = false;
 
 async function pollMigration() {
   let wait = 10000;
   try {
     const st = await api('/api/migration/status');
-    const kind = st.reason === 'probe' ? 'probe' : 'other';
-    if (st.status === 'running') {
+    const kind = st.status === 'running'
+      ? (st.reason === 'probe' ? 'probe' : st.phase === 'repair' ? 'repair' : 'other')
+      : null;
+    if (kind) {
       wait = 2000;
       if (migrationNotice !== kind) {
         migrationNotice = kind;
-        toast(t(kind === 'probe' ? 'idx.repairing' : 'idx.building'));
+        toast(t(kind === 'probe' ? 'idx.repairing'
+          : kind === 'repair' ? 'repair.running' : 'idx.building'));
       }
     } else if (migrationNotice) {
       const repaired = migrationNotice === 'probe';
-      migrationNotice = false;
+      migrationNotice = null;
       if (st.status === 'done') {
         if (repaired && st.probe_bad > 0) toast(t('idx.stillBad', { n: st.probe_bad }));
         else if (st.error) toast(t('idx.failed', { msg: st.error }));
+        else if (st.repair) toast(repairSummaryText(st.repair));
         else toast(t(repaired ? 'idx.repaired' : 'idx.done'));
+        if (st.repair) repairSummaryShown = true;
       } else if (st.status === 'error') {
         toast(t('idx.failed', { msg: st.error }));
       }
+    } else if (st.status === 'done' && st.repair && !st.error && !repairSummaryShown
+               && Date.now() / 1000 - (st.repair.finished_at || 0) < 600) {
+      // 页面打开时整理刚刚做完（没赶上进度提示）：补一次结果，只补这一次
+      repairSummaryShown = true;
+      toast(repairSummaryText(st.repair));
     }
   } catch {}
   setTimeout(pollMigration, wait);
+}
+
+function repairSummaryText(r) {
+  let msg = t('repair.done', { a: r.merged, b: r.held });
+  if (r.dedupe_removed) msg += t('repair.done.dedup', { n: r.dedupe_removed });
+  return msg;
 }
 
 async function init() {
