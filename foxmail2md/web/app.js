@@ -101,7 +101,7 @@ async function api(path, opts = {}) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch {}
     const err = new Error(detail);
-    err.status = res.status;   // 调用方可按状态码分流（409 = 搜索超时）
+    err.status = res.status;   // 调用方可按状态码分流
     throw err;
   }
   return res.json();
@@ -141,28 +141,21 @@ function addrKey(s) {
 }
 
 /* ── 邮件列表 ─────────────────────────────────────────── */
-let loadSeq = 0;          // 请求序号：过期响应不渲染（防慢响应覆盖新结果）
-let loadAbort = null;     // 连打搜索时中止在途请求
-const groupCache = new Map();  // 分组 key → 成员列表（作用域变化时清空）
-// 分层搜索状态：header 层（打字中，~100ms）→ auto 层（停顿 600ms，含正文）→ deep（回车）
-const SEARCH_BUDGET_MS = 3000;   // auto 层时间预算，超时提示回车搜到底
-let autoTimer = null;            // auto 层防抖定时器（header 层据此判断转圈归属）
-const searchState = { deepHint: false, busy: false };
+// 搜索只有一层：停顿 SEARCH_DEBOUNCE_MS 就按"主题 / 发件人 / 正文"一起搜，回车立即搜。
+// 搜索代次（searchGen）：每取一次列表 +1，旧代次的响应一律丢弃——连打时慢响应不会覆盖新结果。
+let searchGen = 0;
+let shownRank = -1;       // 当前代次已显示到第几层：0 = 仅头字段，1 = 头字段 + 正文
+const inflight = [];      // 在途列表请求的中止器
+const groupCache = new Map();  // 分组 key → 成员列表（搜索或作用域变化时清空）
+const SEARCH_DEBOUNCE_MS = 150;
+let searchTimer = null;
 
 function clearGroupCache() { groupCache.clear(); }
 
-function setSearchIndicator(busy, hint) {
-  // 转圈 = 有搜索请求在途（任一层）；hint = 正文搜索超时提示，直到下次输入清除
-  const wrap = $('#searchWrap');
+function setSearchIndicator(busy) {
+  // 转圈 = 当前列表请求还在途（单字搜索要等正文那一路回来才停）
   const spin = $('#searchSpin');
-  const hintEl = $('#searchHint');
-  if (!wrap || !spin || !hintEl) return;
-  searchState.busy = !!busy;
-  searchState.deepHint = !!hint;
-  spin.style.display = searchState.busy ? 'block' : 'none';
-  wrap.classList.toggle('deep-hint', !!hint);
-  hintEl.style.display = hint ? 'block' : 'none';
-  if (hint) hintEl.textContent = t('search.timeout');
+  if (spin) spin.style.display = busy ? 'block' : 'none';
 }
 
 function mailItemHtml(m) {
@@ -178,45 +171,43 @@ function mailItemHtml(m) {
     </button>`;
 }
 
-async function loadMails(mode = 'auto') {
-  // mode: header（打字中，仅头字段）/ auto（停顿后，头字段+正文）/ deep（回车，强制正文）
-  const seq = ++loadSeq;
-  if (loadAbort) loadAbort.abort();
-  const ac = new AbortController();
-  loadAbort = ac;
-  const searching = !!state.search;
-  // 分层只对搜索生效；无搜索的列表/分组 scope 无意义，后端对空 search 直接返回全量
-  const scope = searching ? mode : 'header';
+function abortInflight() {
+  inflight.splice(0).forEach((ac) => ac.abort());
+}
+
+function listUrl(scope) {
+  // 无搜索的列表 / 分组用不到正文，scope 给 header；后端对空 search 直接返回全量
   const params = new URLSearchParams({ search: state.search, order: state.order, scope });
   if (state.archiveId) params.set('archive_id', state.archiveId);
-  // 预算只给 auto 层（deep 由用户显式回车触发，要搜到底）
-  if (searching && mode === 'auto') params.set('budget_ms', SEARCH_BUDGET_MS);
-  const isGroup = !!state.group;
-  if (searching) setSearchIndicator(true, false);
+  if (state.group) {
+    params.set('group', state.group);
+  } else {
+    params.set('page', state.page);
+    params.set('per_page', state.perPage);
+  }
+  return `/api/mails?${params}`;
+}
+
+async function requestList(gen, scope, rank) {
+  // 取一次列表；rank 高的结果可以覆盖低的（单字搜索：正文那一路后到，覆盖先到的头字段结果）
+  const ac = new AbortController();
+  inflight.push(ac);
   let data;
   try {
-    if (isGroup) {
-      params.set('group', state.group);
-      data = await api(`/api/mails?${params}`, { signal: ac.signal });
-    } else {
-      params.set('page', state.page);
-      params.set('per_page', state.perPage);
-      data = await api(`/api/mails?${params}`, { signal: ac.signal });
-    }
+    data = await api(listUrl(scope), { signal: ac.signal });
   } catch (e) {
-    if (ac.signal.aborted) return;  // 已被更新的请求取代（新请求自己管转圈）
-    if (e.status === 409 && searching) {
-      // 正文搜索超时：保留头字段结果，提示回车搜到底
-      if (seq !== loadSeq) return;
-      setSearchIndicator(false, true);
-      return;
-    }
-    setSearchIndicator(false, false);
+    if (ac.signal.aborted) return;  // 被更新的请求取代（新请求自己管转圈）
     throw e;
+  } finally {
+    const i = inflight.indexOf(ac);
+    if (i >= 0) inflight.splice(i, 1);
   }
-  if (seq !== loadSeq) return;
+  if (gen !== searchGen || rank < shownRank) return;  // 过期，或已有更全的一层显示过了
+  const rerank = rank > shownRank && shownRank >= 0;   // 同一代次里更全的一层覆盖先到的
+  shownRank = rank;
+  if (state.search || rerank) clearGroupCache();  // 命中集变了，分组成员要重取
   state.total = data.total;
-  if (isGroup) {
+  if (state.group) {
     renderGroupHeaders(data.groups || []);
     $('#listFooter').innerHTML =
       `<span class="num">${t('list.groups', { n: (data.groups || []).length, m: data.total })}</span>`;
@@ -224,11 +215,32 @@ async function loadMails(mode = 'auto') {
     renderMailList(data.items);
     renderPagination();
   }
-  // header 层回来后若 auto 层已在防抖中等待，转圈交给 auto 层请求关；
-  // 否则（deep 层 / 无后续）直接关
-  const autoPending = searching && mode === 'header' && autoTimer !== null;
-  if (!autoPending) setSearchIndicator(false, false);
-  return data;
+}
+
+async function loadMails() {
+  const gen = ++searchGen;
+  shownRank = -1;
+  abortInflight();
+  if (!state.search) {
+    await requestList(gen, 'header', 1);
+    return;
+  }
+  setSearchIndicator(true);
+  try {
+    if (Array.from(state.search).length === 1) {
+      // 单字：头字段那一路快，先出；头字段 + 正文那一路回来后覆盖。两路并行，等慢的那一路
+      // 结束才停转圈。头字段那一路失败不打扰（正文那一路的结果更全）
+      const [, full] = await Promise.allSettled([
+        requestList(gen, 'header', 0),
+        requestList(gen, 'auto', 1),
+      ]);
+      if (full.status === 'rejected') throw full.reason;
+    } else {
+      await requestList(gen, 'auto', 1);
+    }
+  } finally {
+    if (gen === searchGen) setSearchIndicator(false);
+  }
 }
 
 function groupsLabel() {
@@ -292,6 +304,8 @@ async function loadGroupMembers(block) {
   }
   const params = new URLSearchParams({
     group: state.group, key, search: state.search,
+    // 有搜索词时与分组头同一口径（头字段 + 正文），成员过滤才和分组数量对得上
+    scope: state.search ? 'auto' : 'header',
     order: state.order, per_page: 2000,
   });
   if (state.archiveId) params.set('archive_id', state.archiveId);
@@ -925,40 +939,23 @@ function bindEvents() {
   $('#cleanupCloseBtn').addEventListener('click', () => { $('#cleanupPanel').style.display = 'none'; resetRoute(); });
   $('#guideCloseBtn').addEventListener('click', () => { $('#guidePanel').style.display = 'none'; resetRoute(); });
 
-  // 分层搜索防抖：200ms 出头字段结果（跟手），600ms 后再补正文深搜
-  let headerTimer = null;
-  const runHeaderSearch = () => {
+  // 搜索：停顿 150ms 就出结果（主题 / 发件人 / 正文一起搜），回车立即搜。
+  // 输入法组字过程中的回车是"上屏"，不是搜索
+  const runSearch = () => {
+    searchTimer = null;
     state.search = $('#searchInput').value.trim();
     state.page = 1;
-    clearGroupCache();
-    loadMails('header');
-  };
-  const runAutoSearch = () => {
-    autoTimer = null;
-    if (!state.search) return;
-    loadMails('auto');
+    loadMails();
   };
   $('#searchInput').addEventListener('input', () => {
-    setSearchIndicator(false, false);  // 新输入清掉上次的超时提示
-    clearTimeout(headerTimer);
-    clearTimeout(autoTimer);
-    autoTimer = -1;  // 占位：标记 auto 层待发（header 层回来时据此保留转圈）
-    headerTimer = setTimeout(() => {
-      runHeaderSearch();
-      autoTimer = setTimeout(runAutoSearch, 600);
-    }, 200);
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(runSearch, SEARCH_DEBOUNCE_MS);
   });
   $('#searchInput').addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
+    if (e.key !== 'Enter' || e.isComposing) return;
     e.preventDefault();
-    clearTimeout(headerTimer);
-    clearTimeout(autoTimer);
-    autoTimer = null;
-    state.search = $('#searchInput').value.trim();
-    state.page = 1;
-    if (!state.search) { loadMails('header'); return; }
-    clearGroupCache();
-    loadMails('deep');   // 回车：强制正文 LIKE 搜到底，无预算
+    clearTimeout(searchTimer);
+    runSearch();
   });
   $('#sortSelect').addEventListener('change', (e) => {
     state.order = e.target.value;
@@ -1267,8 +1264,8 @@ async function refreshExportConfigured() {
   return state.exportConfigured;
 }
 
-// 索引后台任务提示。除了启动期的建索引/重建，启动后的全文索引自检也可能在页面打开很久之后
-// 触发一次重建（期间正文搜索会暂时变慢），所以要一直低频轮询；有任务在跑时才提到 2 秒。
+// 索引后台任务提示。除了启动期的建索引/重建，启动后的搜索索引自检也可能在页面打开很久之后
+// 触发一次重建（期间搜索退回较慢的逐行扫描，结果照常完整），所以要一直低频轮询；有任务在跑时才提到 2 秒。
 // migrationNotice 记录"已就哪一类任务提示过"（probe / repair / other）：同一个阶段不反复弹
 // 提示；同一次运行里先后进入不同阶段（建索引 → 整理文件）时各提示一次
 let migrationNotice = null;

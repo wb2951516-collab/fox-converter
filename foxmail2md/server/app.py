@@ -24,7 +24,7 @@ from starlette.background import BackgroundTask
 from ..core import FoxArchive, count_emails, is_fox_file, parse_mail, export_mail
 from ..core.exporter import write_manifest, _safe_filename
 from ..core.repair import run_repair, REPAIR_STAMP, REPAIR_DONE
-from ..core.store import Store, SearchTimeout, FTS_PROBE_SAMPLE, is_dedup_key
+from ..core.store import Store, SearchTimeout, SEARCH_PROBE_SAMPLE, is_dedup_key
 from ..config import (load_config, save_config, get_export_dir, get_data_dir,
                       get_db_path)
 
@@ -33,13 +33,13 @@ app = FastAPI(title='Fox Converter')
 _tasks = {}  # task_id -> {status, progress, total, current_subject, error, source}
 _store = Store(get_db_path(load_config()))
 
-# 老库升级：后台建覆盖索引（统计聚合 / 头字段搜索）+ 回填分组键 + 构建 FTS trigram 索引；
-# 完成前统计走慢扫描、搜索照常可用，功能均不受影响。
-# rebuilt_fts：本次后台任务是否重建了全文索引；reason：触发原因（upgrade 升级 / probe 自检
-# 发现不完整）；probe_bad：最近一次自检核对不上的封数（供升级路径回归测试与排障）；
+# 老库升级：后台建覆盖索引（统计聚合 / 头字段搜索）+ 回填分组键 + 重建搜索索引；
+# 完成前统计走慢扫描、搜索退回逐行 LIKE（慢，但结果完整），功能均不受影响。
+# rebuilt_search：本次后台任务是否重建了搜索索引；reason：触发原因（upgrade 升级 / probe
+# 自检发现不完整）；probe_bad：最近一次自检核对不上的封数（供升级路径回归测试与排障）；
 # repair：存量修复的摘要（phase=repair 期间界面据此换提示语）
 _migration = {'status': 'idle', 'phase': '', 'done': 0, 'total': 0, 'error': '',
-              'rebuilt_fts': False, 'reason': '', 'probe_bad': 0, 'repair': None}
+              'rebuilt_search': False, 'reason': '', 'probe_bad': 0, 'repair': None}
 
 # "导出目录可以动"的信号：平时置位；后台存量修复整理导出目录期间清除，此时导入、删除存档、
 # 迁移都要等它恢复，避免两边同时动同一批文件
@@ -50,33 +50,48 @@ _export_dir_ready.set()
 def _wait_file_repair(timeout: float = 900.0):
     _export_dir_ready.wait(timeout)
 
-# 启动后延迟多少秒做全文索引抽样自检：避开界面首批请求的磁盘争用；≤0 表示关闭（测试用）
+# 启动后延迟多少秒做搜索索引抽样自检：避开界面首批请求的磁盘争用；≤0 表示关闭（测试用）
 SELF_CHECK_DELAY = float(os.environ.get('FOX2MD_SELF_CHECK_DELAY', 8))
+# 界面出来多少秒后在后台预热搜索要用的结构；≤0 表示关闭（测试用）
+WARM_UP_DELAY = float(os.environ.get('FOX2MD_WARM_UP_DELAY', 2))
 
 
-def _fts_rebuild(reason: str):
-    """后台重建全文索引：清空 → 回填分组键 → 分块重建 → 挂触发器并打重建标记"""
+def _search_rebuild(reason: str, recheck=None) -> list:
+    """后台重建搜索索引：清空 → 回填分组键 → 分块重建两个索引 → 导出词项表、挂触发器、
+    打重建标记 → 抽样核对。核对不上就整个重来一次，再只核对上次不过的那几封（recheck
+    给的就是必须复查的邮件 id）。通过后清掉 v2.3.x 的旧全文索引。
+    返回最后仍核对不上的邮件 id（空表 = 全部通过）"""
     total = _store.email_count()
     _migration.update(status='running', phase='prepare', done=0, total=total,
-                      rebuilt_fts=True, reason=reason)
+                      rebuilt_search=True, reason=reason)
     t0 = time.time()
-    _store.fts_build_begin()
-    # 1) 分组键回填（快，秒级；分组接口在 norm 就绪前走前端兜底）
-    while True:
-        n = _store.backfill_norm_keys()
-        _migration['done'] += n
-        if n == 0:
+    for attempt in (1, 2):
+        _store.search_build_begin()
+        # 1) 分组键回填（快，秒级；分组接口在分组键就绪前退回扫表）
+        while True:
+            n = _store.backfill_norm_keys()
+            _migration['done'] += n
+            if n == 0:
+                break
+        # 2) 两个索引分块重建（慢，分块提交，可中断续跑）
+        _migration.update(phase='search', done=0, total=total)
+        while True:
+            done, top = _store.search_build_chunk()
+            _migration['done'] = top
+            if done:
+                break
+        _store.search_build_finish()
+        bad = _store.search_probe(ids=recheck)
+        if not bad:
+            recheck = []
             break
-    # 2) FTS trigram 构建（慢，分块提交，可中断续跑）
-    _migration.update(phase='fts', done=0, total=total)
-    while True:
-        done, top = _store.fts_build_chunk()
-        _migration['done'] = top
-        if done:
-            break
-    _store.fts_build_finish()
+        print(f'搜索索引重建后抽样核对：{len(bad)} 封与内容不一致'
+              + ('，整个重建重来一次' if attempt == 1 else ''))
+        recheck = bad
+    _store.search_retire_legacy()
     _migration.update(done=total)
-    print(f'全文索引重建完成（{reason}）：{total} 封，用时 {time.time() - t0:.0f} 秒')
+    print(f'搜索索引重建完成（{reason}）：{total} 封，用时 {time.time() - t0:.0f} 秒')
+    return recheck
 
 
 def _migration_worker():
@@ -89,11 +104,17 @@ def _migration_worker():
                 _migration.update(status='running', phase='index',
                                   done=0, total=_store.email_count())
                 build()
-        # 1) 全文索引：就绪且带重建标记 → 不动；否则后台重建一次。没有标记的都是 v2.3.5
-        #    之前建立的索引，不保证完整（曾发现按词漏结果、原因未能定位；v2.3.3 还会把
-        #    已建好的索引重复灌一遍），一律重建；fts_build_finish 打上标记后此后不再重建
-        if not (_store.fts_ready() and _store.fts_stamped()) and _store.email_count() > 0:
-            _fts_rebuild('upgrade')
+        # 1) 搜索索引：就绪且带重建标记 → 不动；否则后台重建一次。v2.3.x 的旧全文索引曾
+        #    发现按词漏结果且原因未能定位，不沿用；search_build_finish 打上标记后此后不再重建
+        if not (_store.search_ready() and _store.search_stamped()) and _store.email_count() > 0:
+            still = _search_rebuild('upgrade')
+            if still:
+                # 重建两遍仍核对不上：不是重建能解决的问题，记入跳过名单，避免每次启动重来
+                _store.probe_skip_add(still)
+                print(f'搜索索引：重建后仍有 {len(still)} 封核对不上，已记入跳过名单：{still[:20]}')
+        elif _store.has_legacy_fts():
+            # 上次升级在"重建完成"与"清旧索引"之间中断，或装回过旧版本：新索引现成可用，直接清
+            _store.search_retire_legacy()
         # 2) 存量修复：v2.3.5 及之前重复导入遗留的孤儿目录（附件 404 / 破图）、存档内的
         #    重复邮件、被覆盖的 manifest.json。只移动不删除，去向写进数据目录 logs 下的报告；
         #    全部做完才打标记，中途失败下次启动重做
@@ -115,46 +136,59 @@ def _migration_worker():
         _migration.update(status='error', error=str(e))
 
 
-def _fts_self_check():
-    """全文索引抽样自检：随机抽若干封，核对索引能否按词命中。发现不一致就在后台重建并
-    复查——日常靠导入触发器维护的索引可能悄悄不完整，而 integrity-check 发现不了。
-    每次进程只做一次；重建后仍核对不上的，说明不是重建能解决的问题，记入跳过名单，
-    避免每次启动都误触发重建。"""
+def _search_self_check():
+    """搜索索引抽样自检：随机抽若干封，核对两个索引能否按词命中、词项表里有没有这个词。
+    发现不一致就在后台重建并复查——日常靠导入触发器维护的索引可能悄悄不完整，而
+    integrity-check 发现不了。每次进程只做一次；重建后仍核对不上的，说明不是重建能解决的
+    问题，记入跳过名单，避免每次启动都误触发重建。"""
     t0 = time.time()
-    bad = _store.fts_probe()
+    bad = _store.search_probe()
     _migration['probe_bad'] = len(bad)
     if not bad:
-        print(f'全文索引自检通过（抽样 {FTS_PROBE_SAMPLE} 封以内，用时 {time.time() - t0:.2f} 秒）')
+        print(f'搜索索引自检通过（抽样 {SEARCH_PROBE_SAMPLE} 封以内，用时 {time.time() - t0:.2f} 秒）')
         return
-    print(f'全文索引自检发现不完整：{len(bad)} 封核对不上，后台重建全文索引')
-    _fts_rebuild('probe')
-    still = _store.fts_probe(ids=bad)
+    print(f'搜索索引自检发现不完整：{len(bad)} 封核对不上，后台重建搜索索引')
+    still = _search_rebuild('probe', recheck=bad)
     _migration.update(status='done', probe_bad=len(still))
     if still:
         _store.probe_skip_add(still)
-        _migration.update(error=f'全文索引自检：{len(still)} 封邮件重建后仍核对不上')
-        print(f'全文索引自检：重建后仍有 {len(still)} 封核对不上，已记入跳过名单：{still[:20]}')
+        _migration.update(error=f'搜索索引自检：{len(still)} 封邮件重建后仍核对不上')
+        print(f'搜索索引自检：重建后仍有 {len(still)} 封核对不上，已记入跳过名单：{still[:20]}')
 
 
 def _self_check_later():
-    """等启动期的迁移（建索引 / 重建全文索引）结束再做自检：重建期间索引本来就不完整"""
+    """等启动期的迁移（建索引 / 重建搜索索引）结束再做自检：重建期间索引本来就不完整"""
     try:
         time.sleep(SELF_CHECK_DELAY)
         while _migration['status'] == 'running':
             time.sleep(1)
-        if _store.fts_ready() and _store.email_count() > 0:
-            _fts_self_check()
+        if _store.search_ready() and _store.email_count() > 0:
+            _search_self_check()
     except Exception as e:
         traceback.print_exc()
         if _migration['status'] == 'running':
             _migration.update(status='error', error=str(e))
         else:
-            _migration.update(error=f'全文索引自检失败：{e}')
+            _migration.update(error=f'搜索索引自检失败：{e}')
+
+
+def _warm_up_later():
+    """界面出来以后在后台把搜索要用的瘦结构读进系统缓存：冷启动后的第一次搜索不必现读磁盘。
+    老库升级（后台重建搜索索引）期间不抢磁盘，等它结束再预热"""
+    try:
+        time.sleep(WARM_UP_DELAY)
+        while _migration['status'] == 'running':
+            time.sleep(1)
+        ms = _store.warm_up()
+        print(f'搜索预热完成：{ms:.0f} ms')
+    except Exception:
+        traceback.print_exc()
 
 
 def _needs_background_work() -> bool:
-    """启动后要在后台补做的事：缺覆盖索引 / 全文索引要重建 / 存量修复没做过"""
-    return not (_store.fts_ready() and _store.fts_stamped()
+    """启动后要在后台补做的事：缺覆盖索引 / 搜索索引要重建 / 旧全文索引还没清 / 存量修复没做过"""
+    return not (_store.search_ready() and _store.search_stamped()
+                and not _store.has_legacy_fts()
                 and _store.has_stats_index() and _store.has_header_index()
                 and _store.meta_get(REPAIR_STAMP) == REPAIR_DONE)
 
@@ -164,16 +198,116 @@ if _store.email_count() == 0 and not _store.list_archives():
     _store.meta_set(REPAIR_STAMP, REPAIR_DONE)
 if _needs_background_work():
     # 老库升级：后台建覆盖索引（统计 / 头字段搜索，含定义过旧需重建的）+ 回填分组键 +
-    # 重建全文索引 + 存量修复（全新空库这些都已在 Store 初始化时就位）
+    # 重建搜索索引 + 存量修复（全新空库这些都已在 Store 初始化时就位）
     _migration.update(status='running', phase='prepare', total=_store.email_count())
     threading.Thread(target=_migration_worker, daemon=True,
                      name='fox2md-migration').start()
 if SELF_CHECK_DELAY > 0:
     threading.Thread(target=_self_check_later, daemon=True,
-                     name='fox2md-fts-check').start()
+                     name='fox2md-search-check').start()
+if WARM_UP_DELAY > 0:
+    threading.Thread(target=_warm_up_later, daemon=True,
+                     name='fox2md-warm-up').start()
 
 WEB_DIR = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent.parent))) / 'web'
 SKILL_DIR = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent.parent))) / 'skill'
+
+
+# ── 电源策略：插电时让本进程退出 Windows 的节能降速，电池供电时保持系统默认 ──────
+# 系统给进程降频（Power Throttling / EcoQoS）时，搜索这类要读盘、算一下的请求会明显变慢，
+# 冷启动后的第一次搜索最吃亏。插电时没有省电的顾虑，明确退出；电池供电时不做任何特殊
+# 处理，交给系统按默认策略节电。只改本进程，不动系统设置。
+# FOX2MD_POWER_POLICY=off 关闭（A/B 对照用）。供电状态每隔一段时间重查一次：用着用着拔掉
+# 电源，下一轮就恢复系统默认。
+POWER_POLL_SEC = 60
+_POWER_POLICY_ON = os.environ.get('FOX2MD_POWER_POLICY', 'on').strip().lower() != 'off'
+_power = {'policy': 'on' if _POWER_POLICY_ON else 'off', 'source': 'unknown',
+          'opted_out': False, 'error': ''}
+
+
+def _power_source() -> str:
+    """当前供电状态：'ac'（插电）/ 'battery' / 'unknown'。非 Windows 一律 unknown"""
+    if os.name != 'nt':
+        return 'unknown'
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PowerStatus(ctypes.Structure):
+            _fields_ = [('ACLineStatus', wintypes.BYTE), ('BatteryFlag', wintypes.BYTE),
+                        ('BatteryLifePercent', wintypes.BYTE), ('Reserved', wintypes.BYTE),
+                        ('BatteryLifeTime', wintypes.DWORD), ('BatteryFullLifeTime', wintypes.DWORD)]
+
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.GetSystemPowerStatus.argtypes = [ctypes.c_void_p]
+        k32.GetSystemPowerStatus.restype = wintypes.BOOL
+        st = _PowerStatus()
+        if not k32.GetSystemPowerStatus(ctypes.byref(st)):
+            return 'unknown'
+        return {1: 'ac', 0: 'battery'}.get(st.ACLineStatus, 'unknown')
+    except Exception:
+        return 'unknown'
+
+
+def _set_power_throttle(opt_out: bool):
+    """opt_out=True：退出节能降速（ControlMask 选中"执行速度"这项、StateMask 置 0）；
+    False：恢复系统默认（两项都置 0）。返回 (是否成功, 失败原因)。
+    系统不支持把这项设置读回来（GetProcessInformation 对它报参数错误），只能以设置是否成功为准"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _State(ctypes.Structure):
+            _fields_ = [('Version', wintypes.DWORD), ('ControlMask', wintypes.DWORD),
+                        ('StateMask', wintypes.DWORD)]
+
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                              wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        speed = 0x1  # PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        want = _State(1, speed, 0) if opt_out else _State(1, 0, 0)
+        if not k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(want),
+                                         ctypes.sizeof(want)):   # 4 = ProcessPowerThrottling
+            return False, f'系统错误 {ctypes.get_last_error()}'
+        return True, ''
+    except Exception as e:
+        return False, f'{type(e).__name__}: {e}'
+
+
+def _apply_power_policy():
+    """按当前供电状态设置一次，状态变了在日志里留一行"""
+    src = _power_source()
+    want = src == 'ac'
+    ok, err = _set_power_throttle(opt_out=want) if os.name == 'nt' else (False, '')
+    opted_out = ok and want
+    changed = (src, opted_out, err) != (_power['source'], _power['opted_out'], _power['error'])
+    _power.update(source=src, opted_out=opted_out, error=err)
+    if not changed:
+        return
+    if src == 'ac':
+        line = '插电，本进程已退出节能降速' if ok else f'插电，但退出节能降速失败（{err}）'
+    elif src == 'battery':
+        line = '电池供电，保持系统默认的节能策略' if ok else f'电池供电，恢复系统默认失败（{err}）'
+    else:
+        line = '供电状态未知，保持系统默认的节能策略'
+    print(f'电源策略：{line}')
+
+
+def _power_policy_loop():
+    try:
+        while True:
+            _apply_power_policy()
+            time.sleep(POWER_POLL_SEC)
+    except Exception:
+        traceback.print_exc()
+
+
+if _POWER_POLICY_ON:
+    _apply_power_policy()
+    threading.Thread(target=_power_policy_loop, daemon=True,
+                     name='fox2md-power-policy').start()
 
 
 # ── 鉴权：非同源（跨机/其他来源）访问 /api/* 需 X-API-Key ─────────────────────
@@ -645,8 +779,8 @@ def list_mails(
     scope: str = Query('auto'),
     budget_ms: int = Query(0, ge=0, le=60000),
 ):
-    """scope: header（仅头字段，打字过程）/ auto（头字段+正文 FTS）/ deep（强制正文 LIKE）
-    budget_ms: 时间预算，超时返回 409，前端提示按回车搜到底"""
+    """scope: header（仅头字段）/ auto（头字段+正文）/ deep（同 auto，留给旧调用方）
+    budget_ms: 时间预算（毫秒），超时返回 409；不传 = 不限时"""
     if scope not in ('header', 'auto', 'deep'):
         raise HTTPException(400, 'scope 仅支持 header / auto / deep')
     if not archive_id and not source:
@@ -661,7 +795,7 @@ def list_mails(
         return _store.list_mails(source, archive_id, page, per_page, search, order, group,
                                  search_scope=scope, budget_ms=budget_ms)
     except SearchTimeout:
-        raise HTTPException(409, '正文搜索超时，请按回车继续完整搜索')
+        raise HTTPException(409, '搜索超时，请稍后重试')
 
 
 @app.get('/api/mails/group_members')
@@ -677,7 +811,8 @@ def list_group_members(
     scope: str = Query('header'),
     budget_ms: int = Query(0, ge=0, le=60000),
 ):
-    """分组视图下成员过滤默认仅头字段（分组本身已走全文，成员过滤保持轻量）"""
+    """分组视图下的成员过滤：默认仅头字段（留给旧调用方）；界面有搜索词时传 scope=auto，
+    与分组头同一口径"""
     if group not in ('subject', 'from', 'to'):
         raise HTTPException(400, 'group 仅支持 subject / from / to')
     if scope not in ('header', 'auto', 'deep'):
@@ -687,7 +822,7 @@ def list_group_members(
                                          page, per_page, order,
                                          search_scope=scope, budget_ms=budget_ms)
     except SearchTimeout:
-        raise HTTPException(409, '正文搜索超时，请按回车继续完整搜索')
+        raise HTTPException(409, '搜索超时，请稍后重试')
 
 
 @app.get('/api/mails/{mail_id}')
@@ -882,18 +1017,21 @@ def health():
     不能让它承担聚合（旧版这里做全表 SUM，冷缓存下 7 秒拖住整个启动）。"""
     return {
         'app': 'Fox Converter',
-        'version': '2.3.6',
+        'version': '2.4.0',
         'archives': len(_store.list_archives()),
         'emails': _store.email_count(),
         'auth_required': bool(load_config().get('api_key')),
         'port': load_config().get('port', 8732),
+        # 电源策略的实际状态（排障与 A/B 对照用）：source = ac / battery / unknown
+        'power': dict(_power),
     }
 
 
 @app.get('/api/migration/status')
 async def migration_status():
-    """索引升级进度（前端据此提示"正在优化搜索索引"）"""
-    return dict(_migration)
+    """索引升级进度（前端据此提示"正在优化搜索索引"）。search_ready 为假时搜索退回逐行
+    LIKE，慢但结果完整"""
+    return dict(_migration, search_ready=_store.search_ready())
 
 
 @app.get('/api/agent-key')

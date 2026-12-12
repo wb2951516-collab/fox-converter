@@ -238,7 +238,6 @@ input, select { font: inherit; color: inherit; }
 }
 
 .list-header {
-  position: relative;   /* 搜索超时提示 .search-hint 的定位基准 */
   display: flex;
   gap: 8px;
   padding: 12px;
@@ -286,24 +285,6 @@ input, select { font: inherit; color: inherit; }
 @keyframes spin { to { transform: translateY(-50%) rotate(360deg); } }
 /* type=search 的原生清除按钮在 Webkit 下会和转圈重叠，收窄一点 */
 .search-box input::-webkit-search-cancel-button { -webkit-appearance: none; }
-
-/* 正文搜索超时提示：挂在搜索框下方，淡入 */
-.search-hint {
-  position: absolute;
-  left: 0; right: 0; top: calc(100% + 4px);
-  z-index: 5;
-  padding: 6px 12px;
-  border-radius: 8px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  box-shadow: 0 4px 12px rgba(0,0,0,.08);
-  font-size: .8125rem;
-  color: var(--text-2);
-  animation: hint-in .15s ease;
-  pointer-events: none;
-}
-@keyframes hint-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
-.search-box.deep-hint input { border-color: var(--warning, #d97706); }
 
 .sort-select select {
   height: 38px;
